@@ -240,6 +240,17 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
 
+    // 🔥 CÁLCULO DE ANCHO DINÁMICO PARA EVITAR QUE SE "MUÑUÑE"
+    final double screenWidth = MediaQuery.of(context).size.width;
+    // Cada barra mide 14px + espacio. Calculamos un ancho mínimo por grupo de barras.
+    final double groupWidth = (_uniqueMetrics.length * 18.0) + 50.0;
+    final double calculatedWidth =
+        (_chartData.length * groupWidth) + 80.0; // +80px para el Eje Y
+    // Si lo calculado es menor a la pantalla, usamos la pantalla completa. Si es mayor, se expande.
+    final double chartCanvasWidth = calculatedWidth > screenWidth
+        ? calculatedWidth
+        : screenWidth;
+
     return MasterLayout(
       title: "Tendencias de Crecimiento",
       mode: PageMode.form,
@@ -346,7 +357,7 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
             ),
             const SizedBox(height: 20),
 
-            // LIENZO EXPORTABLE (REPAINT BOUNDARY)
+            // LIENZO EXPORTABLE CON DOBLE SCROLL (VERTICAL Y HORIZONTAL)
             Expanded(
               child: _isLoading
                   ? Center(
@@ -375,73 +386,74 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                       ),
                     )
                   : SingleChildScrollView(
-                      child: RepaintBoundary(
-                        key:
-                            _chartKey, // 🔥 Atamos la captura de imagen a este contenedor
-                        child: Container(
-                          width: double.infinity,
-                          color: colors
-                              .background, // Fondo sólido obligatorio para que la imagen PNG no salga transparente
-                          padding: const EdgeInsets.all(16.0),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.center,
-                            children: [
-                              // Título dentro de la imagen
-                              Text(
-                                (widget.reportData['name'] ?? 'Reporte')
-                                    .toString()
-                                    .toUpperCase(),
-                                style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.bold,
-                                  color: colors.text,
+                      scrollDirection: Axis
+                          .vertical, // 🔥 Scroll Vertical normal de la página
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis
+                            .horizontal, // 🔥 NUEVO: Scroll Horizontal para la gráfica
+                        child: RepaintBoundary(
+                          key: _chartKey,
+                          child: Container(
+                            width:
+                                chartCanvasWidth, // 🔥 LE PASAMOS EL ANCHO MATEMÁTICO DINÁMICO
+                            color: colors.background,
+                            padding: const EdgeInsets.all(16.0),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                Text(
+                                  (widget.reportData['name'] ?? 'Reporte')
+                                      .toString()
+                                      .toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.bold,
+                                    color: colors.text,
+                                  ),
+                                  textAlign: TextAlign.center,
                                 ),
-                                textAlign: TextAlign.center,
-                              ),
-                              const SizedBox(height: 16),
-
-                              // LEYENDA DINÁMICA
-                              Wrap(
-                                spacing: 12,
-                                runSpacing: 8,
-                                alignment: WrapAlignment.center,
-                                children: _uniqueMetrics.asMap().entries.map((
-                                  entry,
-                                ) {
-                                  final color =
-                                      _barColors[entry.key % _barColors.length];
-                                  return Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        width: 12,
-                                        height: 12,
-                                        color: color,
-                                      ),
-                                      const SizedBox(width: 4),
-                                      Text(
-                                        entry.value,
-                                        style: TextStyle(
-                                          color: colors.text,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.bold,
+                                const SizedBox(height: 16),
+                                // LEYENDA DINÁMICA
+                                Wrap(
+                                  spacing: 12,
+                                  runSpacing: 8,
+                                  alignment: WrapAlignment.center,
+                                  children: _uniqueMetrics.asMap().entries.map((
+                                    entry,
+                                  ) {
+                                    final color =
+                                        _barColors[entry.key %
+                                            _barColors.length];
+                                    return Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Container(
+                                          width: 12,
+                                          height: 12,
+                                          color: color,
                                         ),
-                                      ),
-                                    ],
-                                  );
-                                }).toList(),
-                              ),
-                              const SizedBox(
-                                height: 40,
-                              ), // Espacio extra para que los tooltips floten tranquilos
-                              // GRÁFICO
-                              SizedBox(
-                                height:
-                                    350, // Altura fija necesaria para el RepaintBoundary
-                                child: _buildGroupedBarChart(colors),
-                              ),
-                            ],
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          entry.value,
+                                          style: TextStyle(
+                                            color: colors.text,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ],
+                                    );
+                                  }).toList(),
+                                ),
+                                const SizedBox(height: 40),
+                                // GRÁFICO
+                                SizedBox(
+                                  height: 350,
+                                  child: _buildGroupedBarChart(colors),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -452,7 +464,6 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
       ),
     );
   }
-
   Widget _buildGroupedBarChart(AppThemeColors colors) {
     double maxY = 0;
     for (var group in _chartData) {

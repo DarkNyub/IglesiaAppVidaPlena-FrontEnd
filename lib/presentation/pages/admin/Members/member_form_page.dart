@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_cropper/image_cropper.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../data/services/api_service.dart';
 import '../../../../core/constants/api_constants.dart';
@@ -54,6 +55,7 @@ class _MemberFormPageState extends State<MemberFormPage> {
   File? _imageFile;
   String? _photoBase64;
   String? _currentPhotoUrl;
+  String? _defaultMemberAvatarUrl; // 🔥 NUEVO
 
   @override
   void initState() {
@@ -62,6 +64,8 @@ class _MemberFormPageState extends State<MemberFormPage> {
   }
 
   Future<void> _loadCatalogsAndData() async {
+    final prefs = await SharedPreferences.getInstance();
+    _defaultMemberAvatarUrl = prefs.getString('sys_default_member');
     try {
       final responses = await Future.wait([
         _api.get(ApiConstants.organizationStructures),
@@ -442,12 +446,22 @@ class _MemberFormPageState extends State<MemberFormPage> {
                                         image: NetworkImage(_currentPhotoUrl!),
                                         fit: BoxFit.cover,
                                       )
+                                    : (_defaultMemberAvatarUrl != null &&
+                                          _defaultMemberAvatarUrl!.isNotEmpty)
+                                    ? DecorationImage(
+                                        image: NetworkImage(
+                                          _defaultMemberAvatarUrl!,
+                                        ),
+                                        fit: BoxFit.cover,
+                                      )
                                     : null,
                               ),
                               child:
                                   (_imageFile == null &&
                                       (_currentPhotoUrl == null ||
-                                          _currentPhotoUrl!.isEmpty))
+                                          _currentPhotoUrl!.isEmpty) &&
+                                      (_defaultMemberAvatarUrl == null ||
+                                          _defaultMemberAvatarUrl!.isEmpty))
                                   ? Icon(
                                       Icons.person,
                                       size: 60,

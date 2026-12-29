@@ -132,7 +132,7 @@ class AdminDashboardPage extends StatelessWidget {
 
           // 🔥 ACCESO RÁPIDO A LA BITÁCORA DE REPORTES LLENADOS
           _DashboardListTile(
-            title: "Historial de Reportes (Bitácora)",
+            title: "Historial de Formularios (Bitácora)",
             subtitle: "Consulta de formularios diligenciados y anulaciones",
             icon: Icons.history_edu_outlined,
             onTap: () => Navigator.push(

@@ -137,9 +137,7 @@ class _RegistryEventListPageState extends State<RegistryEventListPage> {
     final weekKeys = _groupedByWeekAndEvent.keys.toList();
 
     return MasterLayout(
-      title: isSuperAdmin
-          ? "Bitácora Global (SuperAdmin)"
-          : "Historial de Reportes",
+      title: "Historial de Formularios (Bitácora)",
       mode: PageMode.list,
       child: _isLoading
           ? Center(

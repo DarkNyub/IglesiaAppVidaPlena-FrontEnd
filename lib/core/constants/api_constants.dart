@@ -1,17 +1,21 @@
+/// Catálogo centralizado de rutas relativas de la API REST de Vida Plena.
+/// Evita rutas quemadas dispersas en pantallas y asegura homologación exacta con el backend .NET.
 class ApiConstants {
-  // Ajusta según tu emulador/dispositivo
-  // Android Emulator: 10.0.2.2 | Web/iOS: localhost
-  //static const String baseUrl = "http://localhost:5009/api";
-
   // === AUTH ===
   static const String login = "auth/login";
+  static const String changePassword = "auth/change-password";
+
+  // === CONFIGURACIÓN GLOBAL Y MEDIA (R2) ===
+  static const String settings = "settings";
+  static const String settingsPublic = "settings/public";
+  static const String uploadSystemImage = "settings/upload-system-image";
+  static const String mediaUploadEvidence = "media/upload-evidence";
 
   // === MAESTROS DE SISTEMA ===
   static const String systemRoles = "system-roles";
   static const String userSystemRoles = "user-system-roles";
 
-  // === NUEVA ARQUITECTURA ORGANIZACIONAL ===
-  // Antes eran networks/ministries, ahora todo es estructura
+  // === ARQUITECTURA ORGANIZACIONAL ===
   static const String organizationTypes = "organization-types";
   static const String organizationStructures = "organization-structures";
   static const String churchRoles = "church-function-roles";
@@ -19,6 +23,8 @@ class ApiConstants {
 
   // === MIEMBROS Y USUARIOS ===
   static const String members = "members";
+  static const String myUiConfig = "members/me/ui-config";
+  static const String membersBulkUpload = "members/bulk-upload";
   static const String users = "users";
 
   // === GESTIÓN DE EVENTOS Y FORMULARIOS ===
@@ -26,14 +32,12 @@ class ApiConstants {
   static const String recordTypes = "record-types";
   static const String recordTypeFields = "record-type-fields";
   static const String registryEvents = "registry-events";
-
   static const String reports = "reports";
-  // === HELPERS ===
-  // Obtener estructura del formulario para un evento
-  static String eventStructure(int eventId) =>
-      "$recordTypes/event/$eventId/structure";
 
-  // Obtener campos de un tipo de registro
+  /// Retorna la ruta para obtener la lista de formularios permitidos y pendientes de un evento según los cargos del líder.
+  static String eventStructure(int eventId) => "$events/$eventId/structure";
+
+  /// Retorna la ruta para consultar los campos activos de una plantilla de formulario.
   static String fieldsByRecordType(int recordTypeId) =>
       "$recordTypeFields/by-record-type/$recordTypeId";
 }

@@ -3,9 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:excel/excel.dart' hide Border;
-import 'package:csv/csv.dart'; // 🔥 LIBRERÍA AGREGADA PARA EXPORTAR
+import 'package:csv/csv.dart';
 import 'dart:typed_data';
-import 'package:file_saver/file_saver.dart'; // 🔥 LIBRERÍA AGREGADA PARA GUARDAR
+import 'package:file_saver/file_saver.dart';
 import '../../../../core/constants/api_constants.dart';
 import '../../../../data/repositories/generic_repository.dart';
 import '../../../widgets/master_layout.dart';
@@ -33,29 +33,14 @@ class _MemberListPageState extends State<MemberListPage> {
   String _currentQuery = '';
   String _sortBy = 'name';
   bool _ascending = true;
+
+  // 🔥 ESTADO DEL OJO DE PRIVACIDAD
   bool _showSensitiveData = false;
 
   @override
   void initState() {
     super.initState();
     _loadData();
-  }
-
-  String _maskData(String data, String type) {
-    if (_showSensitiveData || data.isEmpty || data.contains('Sin '))
-      return data;
-
-    if (type == 'email') {
-      final parts = data.split('@');
-      if (parts.length != 2) return "***";
-      return "${parts[0].substring(0, 1)}***@${parts[1]}";
-    }
-
-    // Para teléfonos y documentos: Mostrar solo los últimos 4 dígitos
-    if (data.length > 4) {
-      return "***-***-${data.substring(data.length - 4)}";
-    }
-    return "***";
   }
 
   Future<void> _loadData() async {
@@ -451,9 +436,6 @@ class _MemberListPageState extends State<MemberListPage> {
     }
   }
 
-  // ==========================================
-  // EXPORTAR DIRECTORIO MASIVO (EXCEL/CSV)
-  // ==========================================
   Future<void> _exportToExcel() async {
     if (_filteredItems.isEmpty) {
       _showSnackbar("No hay miembros para exportar.", isWarning: true);
@@ -464,8 +446,6 @@ class _MemberListPageState extends State<MemberListPage> {
 
     try {
       List<List<dynamic>> csvData = [];
-
-      // Encabezados
       csvData.add([
         "ID",
         "Nombres",
@@ -479,21 +459,15 @@ class _MemberListPageState extends State<MemberListPage> {
       ]);
 
       for (var item in _filteredItems) {
-        // 🔥 FORMATEO ESTRUCTURADO DE ROLES Y CARGOS
-        // Ejemplo original que envía el backend: ["Líder - Red Jóvenes", "Facilitador - Grupo X"]
-        // Lo transformamos a: "Red Jóvenes : Líder ; Grupo X : Facilitador"
         final rolesList = item['rolesSummary'] as List<dynamic>? ?? [];
-
         final String rolesFormatted = rolesList
-            .map((r) {
-              String rawStr = r.toString();
-              // Aseguramos que se separe el nombre de la red y el cargo por dos puntos ( : )
-              // Si tu backend usa " - " o " en " para separar, esto lo normaliza visualmente
-              return rawStr.replaceAll(' - ', ' : ').replaceAll(' en ', ' : ');
-            })
-            .join(
-              " ; ",
-            ); // Separamos cada combinación (Red:Cargo) con punto y coma ( ; )
+            .map(
+              (r) => r
+                  .toString()
+                  .replaceAll(' - ', ' : ')
+                  .replaceAll(' en ', ' : '),
+            )
+            .join(" ; ");
 
         csvData.add([
           item['id'] ?? '',
@@ -508,9 +482,7 @@ class _MemberListPageState extends State<MemberListPage> {
         ]);
       }
 
-      // Convertimos a CSV plano
       String csvContent = const CsvEncoder().convert(csvData);
-      // Marcador BOM UTF-8 para que Excel lea los acentos y las ñ correctamente
       List<int> bom = [0xEF, 0xBB, 0xBF];
       List<int> bytes = utf8.encode(csvContent);
       Uint8List finalBytes = Uint8List.fromList(bom + bytes);
@@ -518,7 +490,6 @@ class _MemberListPageState extends State<MemberListPage> {
       String fileName =
           "Directorio_Miembros_${DateTime.now().millisecondsSinceEpoch}";
 
-      // 🔥 Selector nativo para guardar en el dispositivo
       await FileSaver.instance.saveAs(
         name: fileName,
         bytes: finalBytes,
@@ -562,24 +533,33 @@ class _MemberListPageState extends State<MemberListPage> {
         _applyFilters();
       },
       onAdd: () => _navigateToForm(),
-
-      // 🔥 BOTONES EN LA BARRA SUPERIOR
-      actions: [
-        // Botón de DESCARGA masiva (Visible para cualquiera que tenga acceso a la lista)
-        IconButton(
-          icon: Icon(Icons.download, color: colors.text),
-          tooltip: "Exportar Directorio (Excel/CSV)",
-          onPressed: _isLoading ? null : _exportToExcel,
-        ),
-        // Botón de CARGA masiva (Solo Admin/SuperAdmin)
+      customActions: [
         if (canManageStatus)
-          IconButton(
-            icon: Icon(Icons.upload_file, color: colors.text),
-            tooltip: "Carga Masiva (Excel)",
-            onPressed: _isLoading ? null : _showExcelHelpDialog,
+          MasterAction(
+            label: _showSensitiveData
+                ? "Ocultar Privacidad"
+                : "Mostrar Privacidad",
+            icon: _showSensitiveData ? Icons.visibility_off : Icons.visibility,
+            onPressed: () {
+              setState(() => _showSensitiveData = !_showSensitiveData);
+            },
+          ),
+        MasterAction(
+          label: "Exportar (Excel/CSV)",
+          icon: Icons.download,
+          onPressed: () {
+            if (!_isLoading) _exportToExcel();
+          },
+        ),
+        if (canManageStatus)
+          MasterAction(
+            label: "Carga Masiva (Excel)",
+            icon: Icons.upload_file,
+            onPressed: () {
+              if (!_isLoading) _showExcelHelpDialog();
+            },
           ),
       ],
-
       child: _isLoading
           ? Center(
               child: CircularProgressIndicator(color: colors.iconBackground),
@@ -599,6 +579,8 @@ class _MemberListPageState extends State<MemberListPage> {
                   item: _filteredItems[index],
                   colors: colors,
                   canManageStatus: canManageStatus,
+                  showSensitiveData:
+                      _showSensitiveData, // 🔥 PASAMOS LA BANDERA
                   onEdit: () => _navigateToForm(_filteredItems[index]),
                   onToggle: () => _toggleMemberStatus(_filteredItems[index]),
                   onUser: () {
@@ -621,6 +603,7 @@ class _MemberCardItem extends StatelessWidget {
   final Map<String, dynamic> item;
   final AppThemeColors colors;
   final bool canManageStatus;
+  final bool showSensitiveData;
   final VoidCallback onEdit;
   final VoidCallback onToggle;
   final VoidCallback onUser;
@@ -631,6 +614,7 @@ class _MemberCardItem extends StatelessWidget {
     required this.item,
     required this.colors,
     required this.canManageStatus,
+    required this.showSensitiveData,
     required this.onEdit,
     required this.onToggle,
     required this.onUser,
@@ -638,13 +622,81 @@ class _MemberCardItem extends StatelessWidget {
     required this.onCopy,
   });
 
+  // 🔥 MÉTODO PARA ENMASCARAR DATOS
+  String _maskData(String data, String type) {
+    if (showSensitiveData || data.isEmpty || data.contains('Sin ')) return data;
+
+    if (type == 'email') {
+      final parts = data.split('@');
+      if (parts.length != 2) return "***";
+      return "${parts[0].substring(0, 1)}***@${parts[1]}";
+    }
+
+    if (data.length > 4) {
+      return "***-***-${data.substring(data.length - 4)}";
+    }
+    return "***";
+  }
+
+  // 🔥 MODAL PARA VER LA FOTO EN GRANDE
+  void _showPhotoModal(BuildContext context, String photoUrl, String name) {
+    showDialog(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(16),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(context).size.height * 0.5,
+                ),
+                child: Image.network(photoUrl, fit: BoxFit.contain),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              decoration: BoxDecoration(
+                color: colors.cardBackground,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: colors.cardBorder),
+              ),
+              child: Text(
+                name,
+                style: TextStyle(
+                  color: colors.text,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 16,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ),
+            const SizedBox(height: 16),
+            IconButton(
+              icon: const Icon(Icons.cancel, color: Colors.white, size: 40),
+              onPressed: () => Navigator.pop(ctx),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final idItem = item['id'] ?? '';
     final fullName = "${item['firstName'] ?? ''} ${item['lastName'] ?? ''}"
         .trim();
-    final email = item['email'] ?? '';
-    final phone = item['phone'] ?? '';
+    final String? photoUrl = item['photoUrl']; // 🔥 OBTENEMOS LA URL DE LA FOTO
+
+    // ENMASCARAMOS LOS DATOS SENSIBLES
+    final email = _maskData(item['email'] ?? '', 'email');
+    final phone = _maskData(item['phone'] ?? '', 'phone');
+
     final bool isDeleted = item['isDeleted'] ?? false;
     final bool isActive = !isDeleted;
     final linkedUser = item['linkedUser'];
@@ -668,20 +720,41 @@ class _MemberCardItem extends StatelessWidget {
           children: [
             Column(
               children: [
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: colors.iconBackground,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: colors.iconBorder),
-                  ),
-                  child: Text(
-                    fullName.isNotEmpty ? fullName[0].toUpperCase() : "?",
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: colors.iconColor,
+                // 🔥 AVATAR CON IMAGEN Y MODAL
+                GestureDetector(
+                  onTap: () {
+                    if (photoUrl != null && photoUrl.isNotEmpty) {
+                      _showPhotoModal(context, photoUrl, fullName);
+                    }
+                  },
+                  child: Container(
+                    width: 50,
+                    height: 50,
+                    decoration: BoxDecoration(
+                      color: colors.iconBackground,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: colors.iconBorder, width: 1.5),
+                      image: (photoUrl != null && photoUrl.isNotEmpty)
+                          ? DecorationImage(
+                              image: NetworkImage(photoUrl),
+                              fit: BoxFit.cover,
+                            )
+                          : null,
                     ),
+                    child: (photoUrl == null || photoUrl.isEmpty)
+                        ? Center(
+                            child: Text(
+                              fullName.isNotEmpty
+                                  ? fullName[0].toUpperCase()
+                                  : "?",
+                              style: TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                                color: colors.iconColor,
+                              ),
+                            ),
+                          )
+                        : null,
                   ),
                 ),
                 const SizedBox(height: 8),

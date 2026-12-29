@@ -3,7 +3,7 @@ import '../../../../core/constants/api_constants.dart';
 import '../../../../data/repositories/generic_repository.dart';
 import '../../../widgets/master_layout.dart';
 import '../../../../core/app_theme_colors.dart';
-import '../../../../core/system_role_manager.dart'; // <--- MOTOR DE NORMALIZACIÓN
+import '../../../../core/system_role_manager.dart';
 import '../../../../core/user_session.dart';
 import 'organization_structure_form_page.dart';
 
@@ -241,6 +241,80 @@ class _OrganizationStructureListPageState
     }
   }
 
+  // 🔥 WIDGET SEPARADO PARA EL AVATAR CON FOTO Y BADGE DE ESTRUCTURA
+  Widget _buildStructureAvatar(
+    Map<String, dynamic> node,
+    bool hasGrandChildren,
+    AppThemeColors colors,
+  ) {
+    final String? photoUrl = node['photoUrl'];
+    final String name = node['name'] ?? 'E';
+    final initial = name.isNotEmpty ? name[0].toUpperCase() : 'E';
+
+    return Stack(
+      children: [
+        Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: colors.iconBackground,
+            shape: BoxShape.circle,
+            // Si tiene hijos, borde sólido y un poco más grueso. Si no, borde tenue.
+            border: Border.all(
+              color: hasGrandChildren
+                  ? colors.iconColor
+                  : colors.iconBorder.withValues(alpha: 0.5),
+              width: hasGrandChildren ? 2.0 : 1.0,
+            ),
+            image: (photoUrl != null && photoUrl.isNotEmpty)
+                ? DecorationImage(
+                    image: NetworkImage(photoUrl),
+                    fit: BoxFit.cover,
+                  )
+                : null,
+          ),
+          child: (photoUrl == null || photoUrl.isEmpty)
+              ? Center(
+                  child: Text(
+                    initial,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: colors.iconColor,
+                    ),
+                  ),
+                )
+              : null,
+        ),
+        // Badge identificador para estructuras que contienen hijos
+        if (hasGrandChildren)
+          Positioned(
+            bottom: -2,
+            right: -2,
+            child: Container(
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: colors.cardBackground,
+                shape: BoxShape.circle,
+              ),
+              child: Container(
+                padding: const EdgeInsets.all(3),
+                decoration: BoxDecoration(
+                  color: colors.iconBackground,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(
+                  Icons.folder_open,
+                  size: 10,
+                  color: colors.iconColor,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   // --- RECURSIÓN PARA EL ÁRBOL ---
   List<Widget> _buildTreeNodes(
     int? parentId,
@@ -292,7 +366,6 @@ class _OrganizationStructureListPageState
                   if (val == 'clone') _showCloneDialog(node);
                 },
                 itemBuilder: (ctx) => [
-                  // AGREGAR DEBAJO DE LA OPCIÓN "Editar"
                   if (!isDeleted)
                     PopupMenuItem(
                       value: 'clone',
@@ -426,19 +499,8 @@ class _OrganizationStructureListPageState
               collapsedBackgroundColor: Colors.transparent,
               iconColor: colors.text,
               collapsedIconColor: colors.text.withValues(alpha: 0.5),
-              leading: Container(
-                padding: const EdgeInsets.all(6),
-                decoration: BoxDecoration(
-                  color: colors.iconBackground,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: colors.iconBorder),
-                ),
-                child: Icon(
-                  Icons.folder_open,
-                  size: 16,
-                  color: colors.iconColor,
-                ),
-              ),
+              // 🔥 IMPLEMENTAMOS NUESTRO AVATAR PERSONALIZADO AQUÍ
+              leading: _buildStructureAvatar(node, true, colors),
               title: titleRow,
               subtitle: subtitleWidget,
               childrenPadding: const EdgeInsets.only(left: 16, bottom: 8),
@@ -456,11 +518,8 @@ class _OrganizationStructureListPageState
             side: BorderSide(color: colors.cardBorder),
           ),
           child: ListTile(
-            leading: Icon(
-              Icons.subdirectory_arrow_right,
-              size: 20,
-              color: colors.text.withValues(alpha: 0.3),
-            ),
+            // 🔥 Y AQUÍ TAMBIÉN PARA LOS NODOS HIJOS
+            leading: _buildStructureAvatar(node, false, colors),
             title: titleRow,
             subtitle: subtitleWidget,
           ),
@@ -501,15 +560,8 @@ class _OrganizationStructureListPageState
           borderRadius: BorderRadius.circular(8),
         ),
         child: ListTile(
-          leading: Container(
-            padding: const EdgeInsets.all(6),
-            decoration: BoxDecoration(
-              color: colors.iconBackground,
-              shape: BoxShape.circle,
-              border: Border.all(color: colors.iconBorder),
-            ),
-            child: Icon(Icons.search, size: 16, color: colors.iconColor),
-          ),
+          // 🔥 TAMBIÉN PONEMOS LA FOTO EN LOS RESULTADOS DE BÚSQUEDA
+          leading: _buildStructureAvatar(node, false, colors),
           title: Text(
             node['name'],
             style: TextStyle(
@@ -594,7 +646,6 @@ class _OrganizationStructureListPageState
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
 
-    // 🔥 NORMALIZACIÓN
     final normalizedRole = SystemRoles.normalize(UserSession().role);
     final isAdmin =
         normalizedRole == SystemRoles.superAdmin ||
@@ -606,7 +657,7 @@ class _OrganizationStructureListPageState
       enableSearch: true,
       onSearch: (q) => setState(() => _currentQuery = q),
       enableSort: false,
-      onAdd: isAdmin ? () => _navigateToForm() : null, // Ocultar si no es admin
+      onAdd: isAdmin ? () => _navigateToForm() : null,
       child: _isLoading
           ? Center(
               child: CircularProgressIndicator(color: colors.iconBackground),

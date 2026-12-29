@@ -1,46 +1,51 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../data/models/user.dart';
-import 'connection_manager.dart';
 import '../presentation/pages/login_page.dart';
+import 'connection_manager.dart';
 
+/// Singleton en memoria que mantiene el estado de la sesión autenticada del usuario actual.
+/// Centraliza el cierre forzado ante tokens expirados (401) sin depender de un BuildContext local.
 class UserSession {
   static final UserSession _instance = UserSession._internal();
+
+  /// Retorna la instancia única compartida de sesión en toda la aplicación.
   factory UserSession() => _instance;
+
   UserSession._internal();
 
   User? _currentUser;
-  final _storage = const FlutterSecureStorage(); // Agregamos acceso al storage
+  final FlutterSecureStorage _storage = const FlutterSecureStorage();
 
   User? get currentUser => _currentUser;
   String? get role => _currentUser?.systemRole;
   bool get isLogged => _currentUser != null;
 
+  /// Registra el usuario autenticado en memoria al completar login o autologin válido.
   void setSession(User user) {
     _currentUser = user;
-    print("✅ Sesión activa: ${user.username} (Rol: ${user.systemRole})");
+    if (kDebugMode) {
+      debugPrint('Sesión activa: ${user.username} (Rol: ${user.systemRole})');
+    }
   }
 
+  /// Limpia únicamente el estado de sesión en memoria.
   void clearSession() {
     _currentUser = null;
-    print("🔒 Sesión en memoria borrada");
+    if (kDebugMode) {
+      debugPrint('Sesión en memoria limpiada');
+    }
   }
 
-  // 🔥 KILL SWITCH: Limpia todo y redirige al Login
+  /// Destruye credenciales persistidas y redirige al Login usando el NavigatorState global.
   Future<void> forceLogout() async {
     clearSession();
+    await _storage.deleteAll();
 
-    // 1. Destruimos el token caducado del almacenamiento seguro
-    await _storage.delete(key: 'jwt_token');
-    print("🗑️ Token expirado eliminado del dispositivo");
-
-    // 2. Usamos el navigator global para expulsar al usuario a la fuerza
-    final context = ConnectionManager().navigatorKey.currentContext;
-    if (context != null) {
-      Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const LoginPage()),
-        (route) => false, // Destruye todo el historial de pantallas hacia atrás
-      );
-    }
+    ConnectionManager().navigatorKey.currentState?.pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const LoginPage()),
+      (route) => false,
+    );
   }
 }

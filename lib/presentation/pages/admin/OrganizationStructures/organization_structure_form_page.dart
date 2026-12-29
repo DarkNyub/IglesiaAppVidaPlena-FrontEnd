@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_cropper/image_cropper.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../../../data/services/api_service.dart';
 import '../../../../core/constants/api_constants.dart';
@@ -40,6 +41,7 @@ class _OrganizationStructureFormPageState
   File? _imageFile;
   String? _photoBase64;
   String? _currentPhotoUrl;
+  String? _defaultOrgAvatarUrl; // 🔥 NUEVO
 
   @override
   void initState() {
@@ -48,6 +50,8 @@ class _OrganizationStructureFormPageState
   }
 
   Future<void> _loadCatalogs() async {
+    final prefs = await SharedPreferences.getInstance();
+    _defaultOrgAvatarUrl = prefs.getString('sys_default_org');
     try {
       final responses = await Future.wait([
         _api.get(ApiConstants.organizationTypes),
@@ -269,12 +273,22 @@ class _OrganizationStructureFormPageState
                                         image: NetworkImage(_currentPhotoUrl!),
                                         fit: BoxFit.cover,
                                       )
+                                    : (_defaultOrgAvatarUrl != null &&
+                                          _defaultOrgAvatarUrl!.isNotEmpty)
+                                    ? DecorationImage(
+                                        image: NetworkImage(
+                                          _defaultOrgAvatarUrl!,
+                                        ),
+                                        fit: BoxFit.cover,
+                                      )
                                     : null,
                               ),
                               child:
                                   (_imageFile == null &&
                                       (_currentPhotoUrl == null ||
-                                          _currentPhotoUrl!.isEmpty))
+                                          _currentPhotoUrl!.isEmpty) &&
+                                      (_defaultOrgAvatarUrl == null ||
+                                          _defaultOrgAvatarUrl!.isEmpty))
                                   ? Icon(
                                       Icons.business,
                                       size: 60,

@@ -1,40 +1,57 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
 import 'package:intl/date_symbol_data_local.dart';
-import 'data/services/auth_service.dart';
-import 'core/user_session.dart';
-import 'core/ui_provider.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'core/app_theme_colors.dart';
 import 'core/connection_manager.dart';
 import 'core/system_role_manager.dart';
-import 'core/app_theme_colors.dart';
-import 'presentation/pages/login_page.dart';
+import 'core/ui_provider.dart';
+import 'core/user_session.dart';
+import 'data/services/auth_service.dart';
 import 'presentation/pages/RegistryEvents/registry_event_pending_list_page.dart';
 import 'presentation/pages/admin/admin_dashboard_page.dart';
+import 'presentation/pages/change_password_page.dart';
+import 'presentation/pages/login_page.dart';
 
+/// Punto de entrada principal de la aplicación móvil Vida Plena.
+/// Inicializa formato de fechas en español, lee el nombre de instancia (Marca Blanca) y monta UiProvider.
 void main() async {
   try {
     WidgetsFlutterBinding.ensureInitialized();
     await initializeDateFormatting('es', null);
+
+    final prefs = await SharedPreferences.getInstance();
+    final appTitle = prefs.getString('APP_NAME') ?? 'Vida Plena';
+
     runApp(
       MultiProvider(
         providers: [ChangeNotifierProvider(create: (_) => UiProvider())],
-        child: const IglesiaApp(),
+        child: IglesiaApp(appTitle: appTitle),
       ),
     );
   } catch (e) {
-    print("🔥 ERROR FATAL EN MAIN: $e");
+    if (kDebugMode) {
+      debugPrint('Error fatal en main: $e');
+    }
   }
 }
 
+/// Widget raíz que construye el tema dinámico (claro, oscuro o personalizado) y la escala de texto del usuario.
 class IglesiaApp extends StatelessWidget {
-  const IglesiaApp({super.key});
+  final String appTitle;
 
+  /// Inicializa la aplicación raíz con el título resuelto desde configuración global.
+  const IglesiaApp({super.key, required this.appTitle});
+
+  /// Traduce el modo guardado en UiProvider al enum ThemeMode nativo de MaterialApp.
   ThemeMode _getMaterialThemeMode(String mode) {
     if (mode == 'dark') return ThemeMode.dark;
     if (mode == 'light' || mode == 'custom') return ThemeMode.light;
     return ThemeMode.system;
   }
 
+  /// Construye el ThemeData completo aplicando paleta personalizada, densidad visual y extensión AppThemeColors.
   ThemeData _buildDynamicTheme(UiProvider uiProvider, bool isSystemDark) {
     String themeMode = uiProvider.themeMode;
     if (themeMode == 'system') {
@@ -112,13 +129,14 @@ class IglesiaApp extends StatelessWidget {
     );
   }
 
+  /// Monta MaterialApp conectado a UiProvider, escalado de texto y SessionGuard como pantalla inicial.
   @override
   Widget build(BuildContext context) {
     return Consumer<UiProvider>(
       builder: (context, uiProvider, child) {
         return MaterialApp(
           navigatorKey: ConnectionManager().navigatorKey,
-          title: 'Vida Plena Internacional',
+          title: appTitle,
           debugShowCheckedModeBanner: false,
           themeMode: _getMaterialThemeMode(uiProvider.themeMode),
           theme: _buildDynamicTheme(uiProvider, false),
@@ -138,8 +156,10 @@ class IglesiaApp extends StatelessWidget {
   }
 }
 
+/// Pantalla guardiana que valida vigencia real del JWT al arrancar y enruta según rol o cambio obligatorio de clave.
 class SessionGuard extends StatefulWidget {
   const SessionGuard({super.key});
+
   @override
   State<SessionGuard> createState() => _SessionGuardState();
 }
@@ -149,21 +169,21 @@ class _SessionGuardState extends State<SessionGuard> {
   bool _isLoading = true;
   bool _isLogged = false;
 
+  /// Dispara la verificación de autologin al iniciar el árbol de widgets.
   @override
   void initState() {
     super.initState();
     _checkAutoLogin();
   }
 
+  /// Intenta recuperar la sesión persistida validando expiración real del JWT y sincronizando preferencias UI.
   Future<void> _checkAutoLogin() async {
     final success = await _authService.tryAutoLogin();
-    if (success) {
-      if (mounted) {
-        Provider.of<UiProvider>(
-          context,
-          listen: false,
-        ).loadFromUserSession(UserSession().currentUser?.extraData);
-      }
+    if (success && mounted) {
+      Provider.of<UiProvider>(
+        context,
+        listen: false,
+      ).loadFromUserSession(UserSession().currentUser?.extraData);
     }
     if (mounted) {
       setState(() {
@@ -173,6 +193,7 @@ class _SessionGuardState extends State<SessionGuard> {
     }
   }
 
+  /// Enruta al cambio obligatorio de contraseña, Dashboard administrativo, Inicio de Líder o Login.
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
@@ -184,20 +205,19 @@ class _SessionGuardState extends State<SessionGuard> {
         ),
       );
     }
-    if (_isLogged) {
-      if (!UserSession().isLogged) return const LoginPage();
 
-      // 🔥 APLICAMOS LA MAGIA DE LA NORMALIZACIÓN AQUÍ
-      final rawRole = UserSession().role;
-      final normalizedRole = SystemRoles.normalize(rawRole);
+    final currentUser = UserSession().currentUser;
+    if (_isLogged && currentUser != null) {
+      if (currentUser.mustChangePassword) {
+        return const ChangePasswordPage(forceChange: true);
+      }
 
-      // Si es superadmin o admin (independientemente de cómo esté escrito), lo mandamos al Dashboard
-      if (normalizedRole == SystemRoles.superAdmin ||
-          normalizedRole == SystemRoles.admin) {
+      if (SystemRoles.isAdminOrSuper(currentUser.systemRole)) {
         return const AdminDashboardPage();
       }
       return const RegistryEventPendingListPage();
     }
+
     return const LoginPage();
   }
 }

@@ -1,77 +1,77 @@
 import 'package:flutter/material.dart';
 import 'user_session.dart';
 
-/// 🛡️ DICCIONARIO DE ROLES DEL SISTEMA
+/// Catálogo oficial de roles técnicos del sistema y utilidades de normalización.
+/// Mantiene únicamente los 3 roles aprobados (SuperAdmin, Admin y Lider) eliminando roles obsoletos.
 class SystemRoles {
-  // Claves maestras internas (siempre en minúscula y sin espacios)
   static const String superAdmin = 'superadmin';
   static const String admin = 'admin';
   static const String lider = 'lider';
-  static const String user = 'user';
-  static const String report = 'report';
 
-  /// 🪄 MOTOR DE NORMALIZACIÓN ULTRA ROBUSTO:
-  /// Limpia cualquier basura, espacio o tilde que venga de la Base de Datos.
-  /// Ej: "Súper Admin" -> "superadmin"
+  /// Normaliza el nombre del rol eliminando espacios, mayúsculas y tildes para comparaciones seguras.
   static String normalize(String? rawRole) {
     if (rawRole == null || rawRole.trim().isEmpty) return '';
     return rawRole
         .toLowerCase()
         .trim()
-        .replaceAll(
-          RegExp(r'\s+'),
-          '',
-        ) // Elimina todos los espacios intermedios
+        .replaceAll(RegExp(r'\s+'), '')
         .replaceAll(RegExp(r'[áàäâ]'), 'a')
         .replaceAll(RegExp(r'[éèëê]'), 'e')
         .replaceAll(RegExp(r'[íìïî]'), 'i')
         .replaceAll(RegExp(r'[óòöô]'), 'o')
         .replaceAll(RegExp(r'[úùüû]'), 'u');
   }
+
+  /// Indica si el rol recibido corresponde exactamente a SuperAdmin.
+  static bool isSuperAdmin(String? rawRole) => normalize(rawRole) == superAdmin;
+
+  /// Indica si el rol recibido corresponde a SuperAdmin o Admin con permisos de gestión global.
+  static bool isAdminOrSuper(String? rawRole) {
+    final normalized = normalize(rawRole);
+    return normalized == superAdmin || normalized == admin;
+  }
 }
 
-/// 🛡️ WIDGET GESTOR DE ACCESOS
+/// Widget guardián que muestra, deshabilita u oculta elementos de interfaz según el rol activo en sesión.
+/// Soporta además condiciones adicionales (como canAccessReports por AuthorityLevel) sin hardcodear cargos.
 class SystemRoleManager extends StatelessWidget {
   final List<String> allowedRoles;
   final Widget child;
   final Widget? fallback;
   final bool absorbPointer;
+  final bool extraCondition;
 
+  /// Inicializa el gestor de acceso con los roles permitidos y una condición adicional opcional.
   const SystemRoleManager({
     super.key,
     required this.allowedRoles,
     required this.child,
     this.fallback,
     this.absorbPointer = false,
+    this.extraCondition = false,
   });
 
+  /// Evalúa la sesión actual contra los roles autorizados o la condición extra antes de pintar el hijo.
   @override
   Widget build(BuildContext context) {
-    // 1. Obtenemos el rol en bruto desde la sesión
     final rawUserRole = UserSession().role;
-
-    // Si no hay sesión activa, bloqueamos de inmediato
     if (rawUserRole == null) return _handleDenied();
 
-    // 2. Pasamos el rol del usuario por la lavadora (Normalización)
+    if (extraCondition) return child;
+
     final normalizedUserRole = SystemRoles.normalize(rawUserRole);
+    final hasAccess = allowedRoles.any(
+      (role) => SystemRoles.normalize(role) == normalizedUserRole,
+    );
 
-    // 3. Verificamos si el rol normalizado hace match con la lista de permitidos
-    final hasAccess = allowedRoles.any((role) {
-      return SystemRoles.normalize(role) == normalizedUserRole;
-    });
-
-    // 4. Conceder o denegar acceso
-    if (hasAccess) return child;
-    return _handleDenied();
+    return hasAccess ? child : _handleDenied();
   }
 
+  /// Retorna el widget bloqueado visualmente o el fallback vacío cuando el usuario no tiene acceso.
   Widget _handleDenied() {
-    // Si queremos mostrar el elemento pero bloqueado y grisáceo (Modo ReadOnly visual)
     if (absorbPointer) {
       return AbsorbPointer(child: Opacity(opacity: 0.5, child: child));
     }
-    // Si queremos desaparecer el elemento por completo
     return fallback ?? const SizedBox.shrink();
   }
 }

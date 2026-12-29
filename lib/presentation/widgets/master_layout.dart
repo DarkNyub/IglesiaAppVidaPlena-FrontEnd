@@ -1,32 +1,46 @@
 import 'package:flutter/material.dart';
-import '../pages/settings_page.dart';
-import '../../core/user_session.dart';
-import '../../core/system_role_manager.dart';
-import '../../data/services/auth_service.dart';
-import '../pages/login_page.dart';
-import '../pages/RegistryEvents/registry_event_pending_list_page.dart';
 import '../../core/app_theme_colors.dart';
-
-// Imports de módulos
-import '../pages/admin/ChurchFunctionRoles/church_role_list_page.dart';
+import '../../core/system_role_manager.dart';
+import '../../core/user_session.dart';
+import '../../data/services/api_service.dart';
+import '../../data/services/auth_service.dart';
+import '../pages/RegistryEvents/registry_event_list_page.dart';
+import '../pages/RegistryEvents/registry_event_pending_list_page.dart';
 import '../pages/admin/Events/event_list_page.dart';
 import '../pages/admin/Members/member_list_page.dart';
-import '../pages/admin/OrganizationStructures/organization_structure_list_page.dart';
-import '../pages/admin/RecordTypes/record_type_list_page.dart';
 import '../pages/admin/Reports/report_list_page.dart';
-import '../pages/admin/simplesPages/simple_catalog_page.dart';
 import '../pages/admin/Users/user_list_page.dart';
-import '../pages/RegistryEvents/registry_event_list_page.dart';
 import '../pages/admin/admin_dashboard_page.dart';
+import '../pages/change_password_page.dart';
+import '../pages/login_page.dart';
+import '../pages/settings_page.dart';
 
+/// Modos de barra superior soportados por MasterLayout.
 enum PageMode { list, form, view }
 
+/// Opción de ordenamiento presentada en el selector inferior de listados.
 class SortOption {
   final String label;
   final String value;
+
   const SortOption(this.label, this.value);
 }
 
+/// Contrato estandarizado para acciones adicionales agrupadas en el menú de opciones.
+class MasterAction {
+  final String label;
+  final IconData icon;
+  final VoidCallback onPressed;
+
+  const MasterAction({
+    required this.label,
+    required this.icon,
+    required this.onPressed,
+  });
+}
+
+/// Layout maestro reutilizable que unifica AppBar, búsqueda, ordenamiento, guardado y menú lateral por roles.
+/// Habilita Reportes por nivel jerárquico (canAccessReports) y soporta avatares autenticados de Cloudflare R2.
 class MasterLayout extends StatefulWidget {
   final String title;
   final Widget child;
@@ -40,8 +54,9 @@ class MasterLayout extends StatefulWidget {
   final VoidCallback? onSave;
   final bool isSaving;
   final Widget? floatingActionButton;
-  final List<Widget>? actions;
+  final List<MasterAction>? customActions;
 
+  /// Inicializa el contenedor maestro de pantalla con sus capacidades de barra y navegación.
   const MasterLayout({
     super.key,
     required this.title,
@@ -56,7 +71,7 @@ class MasterLayout extends StatefulWidget {
     this.onSave,
     this.isSaving = false,
     this.floatingActionButton,
-    this.actions,
+    this.customActions,
   });
 
   @override
@@ -65,10 +80,11 @@ class MasterLayout extends StatefulWidget {
 
 class _MasterLayoutState extends State<MasterLayout> {
   bool _isSearching = false;
-  final _searchCtrl = TextEditingController();
+  final TextEditingController _searchCtrl = TextEditingController();
   String? _currentSortValue;
   bool _isAscending = true;
 
+  /// Selecciona la primera opción de ordenamiento disponible al inicializar la vista.
   @override
   void initState() {
     super.initState();
@@ -77,18 +93,27 @@ class _MasterLayoutState extends State<MasterLayout> {
     }
   }
 
+  /// Libera el controlador de búsqueda para evitar fugas de memoria al cambiar de pantalla.
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  /// Alterna la barra de búsqueda superior y limpia el filtro al cerrarla.
   void _toggleSearch() {
     setState(() {
       _isSearching = !_isSearching;
       if (!_isSearching) {
         _searchCtrl.clear();
-        if (widget.onSearch != null) widget.onSearch!('');
+        widget.onSearch?.call('');
       }
     });
   }
 
+  /// Abre el modal inferior para elegir criterio y dirección de ordenamiento en listas.
   void _showSortMenu() {
-    if (widget.sortOptions == null) return;
+    if (widget.sortOptions == null || widget.sortOptions!.isEmpty) return;
     final colors = Theme.of(context).extension<AppThemeColors>()!;
 
     showModalBottomSheet(
@@ -111,20 +136,22 @@ class _MasterLayoutState extends State<MasterLayout> {
                   ),
                 ),
               ),
-              ...widget.sortOptions!.map(
-                (opt) => ListTile(
+              ...widget.sortOptions!.map((opt) {
+                final isSelected = _currentSortValue == opt.value;
+                return ListTile(
                   title: Text(opt.label, style: TextStyle(color: colors.text)),
-                  leading: Radio<String>(
-                    value: opt.value,
-                    groupValue: _currentSortValue,
-                    activeColor: colors.iconBackground,
-                    onChanged: (val) =>
-                        setModalState(() => _currentSortValue = val),
+                  leading: Icon(
+                    isSelected
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    color: isSelected
+                        ? colors.iconBackground
+                        : colors.text.withValues(alpha: 0.5),
                   ),
                   onTap: () =>
                       setModalState(() => _currentSortValue = opt.value),
-                ),
-              ),
+                );
+              }),
               Divider(color: colors.cardBorder),
               SwitchListTile(
                 title: Text(
@@ -148,7 +175,9 @@ class _MasterLayoutState extends State<MasterLayout> {
                   child: ElevatedButton(
                     onPressed: () {
                       Navigator.pop(ctx);
-                      _applySort(_currentSortValue!, _isAscending);
+                      if (_currentSortValue != null) {
+                        _applySort(_currentSortValue!, _isAscending);
+                      }
                     },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: colors.buttonBackground,
@@ -171,18 +200,20 @@ class _MasterLayoutState extends State<MasterLayout> {
     );
   }
 
+  /// Actualiza el estado de ordenamiento local y notifica al callback de la pantalla padre.
   void _applySort(String val, bool asc) {
     setState(() {
       _currentSortValue = val;
       _isAscending = asc;
     });
-    if (widget.onSort != null) widget.onSort!(val, asc);
+    widget.onSort?.call(val, asc);
   }
 
+  /// Construye el Scaffold unificado con AppBar contextual, Drawer en vistas de lista y contenido hijo.
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-    List<Widget> appBarActions = [];
+    final List<Widget> appBarActions = [];
 
     if (widget.mode == PageMode.list) {
       if (widget.enableSearch) {
@@ -197,26 +228,89 @@ class _MasterLayoutState extends State<MasterLayout> {
           ),
         );
       }
-      if (!_isSearching && widget.enableSort) {
+
+      final bool hasAdd = !_isSearching && widget.onAdd != null;
+      final bool hasSort = !_isSearching && widget.enableSort;
+      final bool hasCustom =
+          !_isSearching &&
+          widget.customActions != null &&
+          widget.customActions!.isNotEmpty;
+
+      if (hasAdd || hasSort || hasCustom) {
         appBarActions.add(
-          IconButton(
-            onPressed: _showSortMenu,
-            icon: Icon(Icons.sort, color: colors.text),
-            tooltip: "Ordenar",
+          PopupMenuButton<String>(
+            color: colors.cardBackground,
+            icon: Icon(Icons.more_vert, color: colors.text),
+            tooltip: "Opciones",
+            onSelected: (val) {
+              if (val == 'sys_add') {
+                widget.onAdd?.call();
+              } else if (val == 'sys_sort') {
+                _showSortMenu();
+              } else {
+                final action = widget.customActions!.firstWhere(
+                  (a) => a.label == val,
+                );
+                action.onPressed();
+              }
+            },
+            itemBuilder: (ctx) => [
+              if (hasAdd)
+                PopupMenuItem(
+                  value: 'sys_add',
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.add_circle_outline,
+                        color: colors.iconBackground,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        "Nuevo Registro",
+                        style: TextStyle(color: colors.text),
+                      ),
+                    ],
+                  ),
+                ),
+              if (hasSort)
+                PopupMenuItem(
+                  value: 'sys_sort',
+                  child: Row(
+                    children: [
+                      Icon(Icons.sort, color: colors.iconBackground, size: 20),
+                      const SizedBox(width: 12),
+                      Text(
+                        "Ordenar Lista",
+                        style: TextStyle(color: colors.text),
+                      ),
+                    ],
+                  ),
+                ),
+              if ((hasAdd || hasSort) && hasCustom) const PopupMenuDivider(),
+              if (hasCustom)
+                ...widget.customActions!.map(
+                  (action) => PopupMenuItem(
+                    value: action.label,
+                    child: Row(
+                      children: [
+                        Icon(
+                          action.icon,
+                          color: colors.iconBackground,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 12),
+                        Text(
+                          action.label,
+                          style: TextStyle(color: colors.text),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
           ),
         );
-      }
-      if (!_isSearching && widget.onAdd != null) {
-        appBarActions.add(
-          IconButton(
-            onPressed: widget.onAdd,
-            icon: Icon(Icons.add_circle_outline, size: 28, color: colors.text),
-            tooltip: "Nuevo",
-          ),
-        );
-      }
-      if (!_isSearching && widget.actions != null) {
-        appBarActions.addAll(widget.actions!);
       }
     } else if (widget.mode == PageMode.form) {
       if (widget.onSave != null) {
@@ -238,7 +332,7 @@ class _MasterLayoutState extends State<MasterLayout> {
         );
       }
     }
-    appBarActions.add(const SizedBox(width: 10));
+    appBarActions.add(const SizedBox(width: 5));
 
     return Scaffold(
       backgroundColor: colors.background,
@@ -284,14 +378,21 @@ class _MasterLayoutState extends State<MasterLayout> {
     );
   }
 
+  /// Construye el menú lateral respetando únicamente los 3 roles oficiales y el permiso canAccessReports por AuthorityLevel.
   Widget _buildDrawer(BuildContext context, AppThemeColors colors) {
     final session = UserSession();
-    final username = session.currentUser?.username ?? 'Usuario';
-    final role = session.role ?? 'Invitado';
+    final currentUser = session.currentUser;
+    final String fullName = (currentUser?.fullName.isNotEmpty == true)
+        ? currentUser!.fullName
+        : 'Usuario';
+    final String username = currentUser?.username ?? 'user';
+    final String? resolvedPhotoUrl = ApiService.resolveMediaUrl(
+      currentUser?.photoUrl,
+    );
+    final String token = currentUser?.token ?? '';
+    final String role = session.role ?? 'Invitado';
+    final bool canAccessReports = currentUser?.canAccessReports == true;
     final authService = AuthService();
-    final String fullName =
-        "${session.currentUser?.FirstName ?? ''} ${session.currentUser?.LastName ?? ''}";
-    final String? photoUrl = session.currentUser?.photoUrl;
 
     return Drawer(
       backgroundColor: colors.cardBackground,
@@ -303,38 +404,21 @@ class _MasterLayoutState extends State<MasterLayout> {
               style: TextStyle(
                 color: colors.iconColor,
                 fontWeight: FontWeight.bold,
+                fontSize: 16,
               ),
             ),
             accountEmail: Text(
-              "Rol: $role",
-              style: TextStyle(color: colors.iconColor.withValues(alpha: 0.8)),
-            ),
-            currentAccountPicture: Container(
-              decoration: BoxDecoration(
-                color: colors.iconColor,
-                shape: BoxShape.circle,
-                border: Border.all(color: colors.iconBackground, width: 2),
-                // 🔥 Inyectamos la foto si existe
-                image: (photoUrl != null && photoUrl.isNotEmpty)
-                    ? DecorationImage(
-                        image: NetworkImage(photoUrl),
-                        fit: BoxFit.cover,
-                      )
-                    : null,
+              "@$username | Rol: $role",
+              style: TextStyle(
+                color: colors.iconColor.withValues(alpha: 0.8),
+                fontSize: 12,
               ),
-              // Si no hay foto, mostramos la inicial del nombre real
-              child: (photoUrl == null || photoUrl.isEmpty)
-                  ? Center(
-                      child: Text(
-                        fullName.isNotEmpty ? fullName[0].toUpperCase() : "U",
-                        style: TextStyle(
-                          fontSize: 24,
-                          color: colors.iconBackground,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    )
-                  : null,
+            ),
+            currentAccountPicture: _buildDrawerAvatar(
+              fullName: fullName,
+              resolvedPhotoUrl: resolvedPhotoUrl,
+              token: token,
+              colors: colors,
             ),
             decoration: BoxDecoration(color: colors.iconBackground),
           ),
@@ -343,7 +427,7 @@ class _MasterLayoutState extends State<MasterLayout> {
               padding: EdgeInsets.zero,
               children: [
                 SystemRoleManager(
-                  allowedRoles: const [SystemRoles.lider, SystemRoles.user],
+                  allowedRoles: const [SystemRoles.lider],
                   child: _drawerItem(
                     context,
                     Icons.home,
@@ -385,7 +469,7 @@ class _MasterLayoutState extends State<MasterLayout> {
                   allowedRoles: const [
                     SystemRoles.superAdmin,
                     SystemRoles.admin,
-                  ], // 🚫 LÍDER NO CREA EVENTOS
+                  ],
                   child: _drawerItem(
                     context,
                     Icons.event,
@@ -394,14 +478,11 @@ class _MasterLayoutState extends State<MasterLayout> {
                     colors,
                   ),
                 ),
-
-                // 🔥 PERMISO ACTUALIZADO: AHORA EL LÍDER PUEDE VER LA BITÁCORA DE SU RED
                 SystemRoleManager(
                   allowedRoles: const [
                     SystemRoles.superAdmin,
                     SystemRoles.admin,
                     SystemRoles.lider,
-                    SystemRoles.report,
                   ],
                   child: _drawerItem(
                     context,
@@ -411,13 +492,12 @@ class _MasterLayoutState extends State<MasterLayout> {
                     colors,
                   ),
                 ),
-
                 SystemRoleManager(
                   allowedRoles: const [
                     SystemRoles.superAdmin,
                     SystemRoles.admin,
-                    SystemRoles.report,
                   ],
+                  extraCondition: canAccessReports,
                   child: _drawerItem(
                     context,
                     Icons.bar_chart,
@@ -458,6 +538,25 @@ class _MasterLayoutState extends State<MasterLayout> {
                     );
                   },
                 ),
+                ListTile(
+                  leading: Icon(
+                    Icons.lock_reset,
+                    color: colors.text.withValues(alpha: 0.6),
+                  ),
+                  title: Text(
+                    "Cambiar Contraseña",
+                    style: TextStyle(color: colors.text),
+                  ),
+                  onTap: () {
+                    Navigator.pop(context);
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const ChangePasswordPage(),
+                      ),
+                    );
+                  },
+                ),
               ],
             ),
           ),
@@ -488,6 +587,46 @@ class _MasterLayoutState extends State<MasterLayout> {
     );
   }
 
+  /// Pinta el avatar circular del usuario en el Drawer enviando Authorization Bearer si la foto vive en R2 privado.
+  Widget _buildDrawerAvatar({
+    required String fullName,
+    required String? resolvedPhotoUrl,
+    required String token,
+    required AppThemeColors colors,
+  }) {
+    final fallback = CircleAvatar(
+      backgroundColor: colors.iconColor,
+      child: Text(
+        fullName.isNotEmpty ? fullName[0].toUpperCase() : "U",
+        style: TextStyle(
+          fontSize: 24,
+          color: colors.iconBackground,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+
+    if (resolvedPhotoUrl == null || resolvedPhotoUrl.isEmpty) return fallback;
+
+    final headers =
+        ApiService.isPrivateMediaUrl(resolvedPhotoUrl) && token.isNotEmpty
+        ? {'Authorization': 'Bearer $token'}
+        : null;
+
+    return ClipOval(
+      child: Container(
+        color: colors.iconColor,
+        child: Image.network(
+          resolvedPhotoUrl,
+          headers: headers,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => fallback,
+        ),
+      ),
+    );
+  }
+
+  /// Crea una fila estándar de navegación del Drawer que cierra el menú y abre la pantalla destino.
   Widget _drawerItem(
     BuildContext context,
     IconData icon,
