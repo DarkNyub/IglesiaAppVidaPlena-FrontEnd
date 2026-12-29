@@ -1,14 +1,21 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import '../../../../data/services/api_service.dart';
-import '../../../../core/constants/api_constants.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../../../../core/app_theme_colors.dart';
-import '../../../widgets/ui_components/app_inputs.dart';
+import '../../../../core/constants/api_constants.dart';
+import '../../../../core/system_role_manager.dart';
+import '../../../../core/user_session.dart';
+import '../../../../data/services/api_service.dart';
 import '../../../widgets/master_layout.dart';
+import '../../../widgets/ui_components/app_inputs.dart';
 
+/// Formulario de creación y edición de cuentas de usuario con buscador en servidor de mínimo N letras.
+/// Evita descargar el directorio completo, asigna 'Lider' por defecto y protege el rol SuperAdmin frente a Admin.
 class UserFormPage extends StatefulWidget {
   final Map<String, dynamic>? existingUser;
   final Map<String, dynamic>? memberToLink;
 
+  /// Inicializa el formulario en modo creación, creación desde ficha de miembro o edición de cuenta existente.
   const UserFormPage({super.key, this.existingUser, this.memberToLink});
 
   @override
@@ -16,174 +23,330 @@ class UserFormPage extends StatefulWidget {
 }
 
 class _UserFormPageState extends State<UserFormPage> {
-  final _api = ApiService();
-  final _formKey = GlobalKey<FormState>();
+  final ApiService _api = ApiService();
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
 
-  final _usernameCtrl = TextEditingController();
-  final _passwordCtrl = TextEditingController();
+  final TextEditingController _usernameCtrl = TextEditingController();
+  final TextEditingController _passwordCtrl = TextEditingController();
 
   int? _selectedRoleId;
   int? _selectedMemberId;
+  String _selectedMemberLabel = '';
   bool _lockMemberSelection = false;
+  int _minSearchChars = 3;
 
   List<dynamic> _availableSystemRoles = [];
-  List<dynamic> _availableMembers = [];
-
   bool _isSaving = false;
   bool _isLoadingInitial = true;
-
   bool _isActive = true;
   bool _isDeleted = false;
+  bool _mustChangePassword = false;
 
   String? _createdBy;
   String? _createdDate;
   String? _lastModifiedBy;
   String? _lastModifiedDate;
 
+  /// Carga únicamente roles técnicos activos y el parámetro SEARCH_MIN_CHARS sin descargar todos los miembros.
   @override
   void initState() {
     super.initState();
     _loadData();
   }
 
+  /// Libera los controladores de usuario y contraseña al cerrar el formulario.
+  @override
+  void dispose() {
+    _usernameCtrl.dispose();
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  /// Obtiene el catálogo de roles técnicos y pre-llena el formulario si corresponde a edición o vínculo directo.
   Future<void> _loadData() async {
     try {
-      final responses = await Future.wait([
-        _api.get(ApiConstants.systemRoles),
-        _api.get(ApiConstants.members),
-      ]);
+      final prefs = await SharedPreferences.getInstance();
+      final minChars =
+          int.tryParse(prefs.getString('SEARCH_MIN_CHARS') ?? '3') ?? 3;
+      final rolesResponse = await _api.get(ApiConstants.systemRoles);
+      final actorIsSuperAdmin = SystemRoles.isSuperAdmin(UserSession().role);
 
-      if (mounted) {
-        setState(() {
-          // --- 1. FILTRO PARA ROLES DE SISTEMA (Solo Activos) ---
-          if (responses[0] is List) {
-            _availableSystemRoles = (responses[0] as List)
-                .where((role) => role['isDeleted'] != true)
-                .toList();
-          } else {
-            _availableSystemRoles = [];
-          }
+      if (!mounted) return;
+      setState(() {
+        _minSearchChars = minChars;
+        if (rolesResponse is List) {
+          _availableSystemRoles = rolesResponse.where((role) {
+            if (role is! Map || role['isDeleted'] == true) return false;
+            final isSuperRole = SystemRoles.isSuperAdmin(
+              role['name']?.toString(),
+            );
+            return actorIsSuperAdmin || !isSuperRole;
+          }).toList();
+        } else {
+          _availableSystemRoles = [];
+        }
 
-          // --- 2. FILTRO PARA MIEMBROS (Sin cuenta y Activos) ---
-          if (responses[1] is List) {
-            final allMembers = responses[1] as List<dynamic>;
-            final currentMemberId = widget.existingUser?['memberId'];
+        if (widget.existingUser != null) {
+          _populateExistingUser(widget.existingUser!);
+        } else if (widget.memberToLink != null) {
+          _populateFromMember(widget.memberToLink!);
+        } else {
+          _setDefaultRole();
+        }
 
-            _availableMembers =
-                allMembers.where((m) {
-                  final bool isDeleted = m['isDeleted'] == true;
-                  final bool hasUserAssigned = m['hasUserAccount'] == true;
-                  final bool isCurrentMember =
-                      currentMemberId != null && m['id'] == currentMemberId;
-
-                  return !isDeleted && (!hasUserAssigned || isCurrentMember);
-                }).toList()..sort(
-                  (a, b) => (a['firstName'] ?? '').toString().compareTo(
-                    (b['firstName'] ?? '').toString(),
-                  ),
-                );
-          } else {
-            _availableMembers = [];
-          }
-
-          if (widget.existingUser != null) {
-            _populateExistingUser(widget.existingUser!);
-          } else if (widget.memberToLink != null) {
-            _populateFromMember(widget.memberToLink!);
-          } else {
-            _setDefaultRole();
-          }
-
-          _isLoadingInitial = false;
-        });
-      }
+        _isLoadingInitial = false;
+      });
     } catch (e) {
-      if (mounted) setState(() => _isLoadingInitial = false);
+      if (!mounted) return;
+      setState(() => _isLoadingInitial = false);
+      _showSnackbar(e.toString().replaceAll('Exception: ', ''), isError: true);
     }
   }
 
+  /// Hidrata campos y metadatos de auditoría cuando se edita una cuenta existente.
   void _populateExistingUser(Map<String, dynamic> user) {
-    _usernameCtrl.text = user['username'] ?? '';
-    _selectedMemberId = user['memberId'];
+    _usernameCtrl.text = (user['username'] ?? '').toString();
+    _selectedMemberId = user['memberId'] as int?;
+    _selectedMemberLabel =
+        (user['memberFullName'] ?? 'Miembro #${user['memberId'] ?? ''}')
+            .toString();
     _isActive = user['isActive'] ?? true;
-    _isDeleted = user['isDeleted'] ?? false;
+    _isDeleted = user['isDeleted'] == true;
+    _mustChangePassword = user['mustChangePassword'] == true;
 
-    _createdBy = user['createdBy'];
-    _createdDate = user['createdDate'];
-    _lastModifiedBy = user['lastModifiedBy'];
-    _lastModifiedDate = user['lastModifiedDate'];
+    _createdBy = user['createdBy']?.toString();
+    _createdDate = user['createdDate']?.toString();
+    _lastModifiedBy = user['lastModifiedBy']?.toString();
+    _lastModifiedDate = user['lastModifiedDate']?.toString();
 
     final currentRoles = user['systemRoles'];
     if (currentRoles is List && currentRoles.isNotEmpty) {
       final firstRole = currentRoles.first;
       if (firstRole is Map) {
-        _selectedRoleId = firstRole['id'];
+        final roleId = firstRole['id'] as int?;
+        if (roleId != null &&
+            _availableSystemRoles.any((r) => r['id'] == roleId)) {
+          _selectedRoleId = roleId;
+        }
       }
     }
   }
 
+  /// Pre-llena el formulario cuando se invoca desde la ficha de un miembro sin cuenta.
   void _populateFromMember(Map<String, dynamic> member) {
-    _usernameCtrl.text = member['email'] ?? '';
-    _selectedMemberId = member['id'];
+    _usernameCtrl.text = (member['email'] ?? '').toString();
+    _selectedMemberId = member['id'] as int?;
+    _selectedMemberLabel =
+        '${member['firstName'] ?? ''} ${member['lastName'] ?? ''}'.trim();
     _lockMemberSelection = true;
     _setDefaultRole();
   }
 
+  /// Selecciona por defecto el rol oficial 'Lider' (reemplazando el rol obsoleto 'User').
   void _setDefaultRole() {
-    if (_availableSystemRoles.isNotEmpty) {
-      final userRole = _availableSystemRoles.firstWhere(
-        (r) => r['name'] == 'User',
-        orElse: () => _availableSystemRoles.first,
-      );
-      _selectedRoleId = userRole['id'];
-    }
+    if (_availableSystemRoles.isEmpty) return;
+    final defaultRole = _availableSystemRoles.firstWhere(
+      (r) => SystemRoles.normalize(r['name']?.toString()) == SystemRoles.lider,
+      orElse: () => _availableSystemRoles.first,
+    );
+    _selectedRoleId = defaultRole['id'] as int?;
   }
 
-  void _showSnackbar(String msg, {bool isError = false}) {
-    final colors = Theme.of(context).extension<AppThemeColors>()!;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg, style: TextStyle(color: colors.text)),
-        backgroundColor: isError ? colors.errorColor : colors.successColor,
+  /// Abre el modal buscador en servidor exigiendo mínimo SEARCH_MIN_CHARS letras antes de consultar.
+  Future<void> _openMemberSearchDialog(AppThemeColors colors) async {
+    final searchCtrl = TextEditingController();
+    Timer? debounce;
+    List<dynamic> results = [];
+    bool searching = false;
+    String? infoMessage =
+        'Escribe al menos $_minSearchChars letras (nombre, cédula o email)...';
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: colors.cardBackground,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setModalState) {
+          void triggerSearch(String raw) {
+            final term = raw.trim();
+            debounce?.cancel();
+
+            if (term.length < _minSearchChars) {
+              setModalState(() {
+                searching = false;
+                results = [];
+                infoMessage =
+                    'Escribe al menos $_minSearchChars letras para buscar...';
+              });
+              return;
+            }
+
+            debounce = Timer(const Duration(milliseconds: 350), () async {
+              setModalState(() {
+                searching = true;
+                infoMessage = null;
+              });
+              try {
+                final query = Uri(queryParameters: {'q': term}).query;
+                final data = await _api.get(
+                  '${ApiConstants.membersSearchAvailable}?$query',
+                );
+                if (!ctx.mounted) return;
+                setModalState(() {
+                  results = data is List ? data : [];
+                  searching = false;
+                  if (results.isEmpty) {
+                    infoMessage =
+                        'No se encontraron miembros disponibles sin cuenta.';
+                  }
+                });
+              } catch (e) {
+                if (!ctx.mounted) return;
+                setModalState(() {
+                  searching = false;
+                  results = [];
+                  infoMessage = e.toString().replaceAll('Exception: ', '');
+                });
+              }
+            });
+          }
+
+          return DraggableScrollableSheet(
+            initialChildSize: 0.72,
+            minChildSize: 0.45,
+            maxChildSize: 0.92,
+            expand: false,
+            builder: (_, scrollController) => Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Buscar Miembro Disponible',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold,
+                      color: colors.text,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: searchCtrl,
+                    autofocus: true,
+                    style: TextStyle(color: colors.text),
+                    decoration: InputDecoration(
+                      labelText: 'Nombre, apellido, cédula o email',
+                      prefixIcon: Icon(
+                        Icons.search,
+                        color: colors.iconBackground,
+                      ),
+                    ),
+                    onChanged: triggerSearch,
+                  ),
+                  const SizedBox(height: 12),
+                  if (searching)
+                    const Expanded(
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (infoMessage != null)
+                    Expanded(
+                      child: Center(
+                        child: Text(
+                          infoMessage!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: colors.text.withValues(alpha: 0.65),
+                          ),
+                        ),
+                      ),
+                    )
+                  else
+                    Expanded(
+                      child: ListView.separated(
+                        controller: scrollController,
+                        itemCount: results.length,
+                        separatorBuilder: (_, _) =>
+                            Divider(height: 1, color: colors.cardBorder),
+                        itemBuilder: (_, idx) {
+                          final m = results[idx] as Map;
+                          final fullName =
+                              (m['fullName'] ??
+                                      '${m['firstName'] ?? ''} ${m['lastName'] ?? ''}')
+                                  .toString()
+                                  .trim();
+                          final doc = (m['document'] ?? '').toString();
+                          final email = (m['email'] ?? '').toString();
+
+                          return ListTile(
+                            leading: Icon(
+                              Icons.person_outline,
+                              color: colors.iconBackground,
+                            ),
+                            title: Text(
+                              fullName,
+                              style: TextStyle(
+                                color: colors.text,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              [
+                                if (doc.isNotEmpty) 'Doc: $doc',
+                                if (email.isNotEmpty) email,
+                              ].join(' | '),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: colors.text.withValues(alpha: 0.65),
+                              ),
+                            ),
+                            onTap: () {
+                              setState(() {
+                                _selectedMemberId = m['id'] as int;
+                                _selectedMemberLabel = fullName;
+                                if (_usernameCtrl.text.trim().isEmpty &&
+                                    email.isNotEmpty) {
+                                  _usernameCtrl.text = email;
+                                }
+                              });
+                              Navigator.pop(ctx);
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
+
+    debounce?.cancel();
+    searchCtrl.dispose();
   }
 
+  /// Valida el formulario y envía POST o PUT contra /api/users.
   Future<void> _save() async {
     if (!_formKey.currentState!.validate()) return;
-    if (_selectedRoleId == null) {
-      _showSnackbar("Debes seleccionar un rol de sistema", isError: true);
-      return;
-    }
     if (_selectedMemberId == null) {
-      _showSnackbar("Debes vincular un miembro", isError: true);
+      _showSnackbar('Debes vincular un miembro disponible.', isError: true);
       return;
     }
 
     setState(() => _isSaving = true);
 
-    Map<String, dynamic> payload = widget.existingUser != null
-        ? Map<String, dynamic>.from(widget.existingUser!)
-        : {};
-
-    payload['username'] = _usernameCtrl.text.trim();
-    payload['memberId'] = _selectedMemberId;
-    payload['systemRoleIds'] = [_selectedRoleId];
-    payload['isActive'] = _isActive;
-
-    payload.remove('systemRoles');
-    payload.remove('memberFullName');
-    payload.remove('rolesSummary');
-
-    if (widget.existingUser == null) {
-      payload["password"] = _passwordCtrl.text.trim();
-    } else {
-      if (_passwordCtrl.text.isNotEmpty) {
-        payload["password"] = _passwordCtrl.text.trim();
-      } else {
-        payload.remove("password");
-      }
-    }
+    final payload = <String, dynamic>{
+      'username': _usernameCtrl.text.trim(),
+      'memberId': _selectedMemberId,
+      'isActive': _isActive,
+      'mustChangePassword': _mustChangePassword,
+      'systemRoleIds': _selectedRoleId != null ? [_selectedRoleId] : [],
+      if (_passwordCtrl.text.isNotEmpty) 'password': _passwordCtrl.text,
+    };
 
     try {
       if (widget.existingUser == null) {
@@ -195,48 +358,29 @@ class _UserFormPageState extends State<UserFormPage> {
         );
       }
 
-      if (mounted) {
-        Navigator.pop(context, true);
-        _showSnackbar("Usuario guardado correctamente");
-      }
+      if (!mounted) return;
+      _showSnackbar('Usuario guardado exitosamente.');
+      Navigator.pop(context, true);
     } catch (e) {
-      if (mounted) _showSnackbar("Error: $e", isError: true);
+      if (!mounted) return;
+      _showSnackbar(e.toString().replaceAll('Exception: ', ''), isError: true);
     } finally {
       if (mounted) setState(() => _isSaving = false);
     }
   }
 
-  String _getMemberNameForReadOnly() {
-    if (widget.existingUser?['memberFullName'] != null &&
-        widget.existingUser!['memberFullName'].toString().isNotEmpty) {
-      return widget.existingUser!['memberFullName'];
-    }
-    final found = _availableMembers
-        .where((m) => m['id'] == _selectedMemberId)
-        .toList();
-    if (found.isNotEmpty) {
-      return "${found.first['firstName'] ?? ''} ${found.first['lastName'] ?? ''}"
-          .trim();
-    }
-    return "Miembro asociado";
-  }
-
-  // 🔥 MOSTRAR MODAL DE BÚSQUEDA DE MIEMBRO
-  void _openMemberSearchDialog(AppThemeColors colors) {
-    showDialog(
-      context: context,
-      builder: (ctx) => _MemberSearchModal(
-        members: _availableMembers,
-        colors: colors,
-        onSelected: (member) {
-          setState(() {
-            _selectedMemberId = member['id'];
-          });
-        },
+  /// Muestra SnackBar flotante de confirmación o error con texto contrastado.
+  void _showSnackbar(String msg, {bool isError = false}) {
+    final colors = Theme.of(context).extension<AppThemeColors>()!;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg, style: const TextStyle(color: Colors.white)),
+        backgroundColor: isError ? colors.errorColor : colors.successColor,
       ),
     );
   }
 
+  /// Construye el formulario de cuenta de acceso con selector buscable de miembro, rol y auditoría.
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
@@ -247,13 +391,8 @@ class _UserFormPageState extends State<UserFormPage> {
       color: colors.text.withValues(alpha: 0.8),
     );
 
-    final selectedMember = _availableMembers.firstWhere(
-      (m) => m['id'] == _selectedMemberId,
-      orElse: () => null,
-    );
-
     return MasterLayout(
-      title: isEditing ? "Editar Usuario" : "Nuevo Usuario",
+      title: isEditing ? 'Editar Usuario' : 'Nuevo Usuario',
       mode: PageMode.form,
       onSave: _save,
       isSaving: _isSaving,
@@ -266,21 +405,18 @@ class _UserFormPageState extends State<UserFormPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text("Configuración de Acceso", style: sectionTitleStyle),
+                    Text('Configuración de Acceso', style: sectionTitleStyle),
                     const SizedBox(height: 15),
-
-                    // --- BUSCADOR CON LÍMITE DE RESULTADOS O MODO LECTURA ---
                     if (isEditing || _lockMemberSelection)
                       AppTextField(
                         controller: TextEditingController(
-                          text: _getMemberNameForReadOnly(),
+                          text: _selectedMemberLabel,
                         ),
-                        label: "Miembro Asociado",
+                        label: 'Miembro Asociado',
                         prefixIcon: Icons.lock_person,
                         readOnly: true,
                       )
                     else ...[
-                      // TARJETA DE SELECCIÓN DE MIEMBRO CON BUSCADOR MODAL
                       InkWell(
                         onTap: () => _openMemberSearchDialog(colors),
                         borderRadius: BorderRadius.circular(8),
@@ -303,7 +439,7 @@ class _UserFormPageState extends State<UserFormPage> {
                             children: [
                               Icon(
                                 Icons.person_search,
-                                color: colors.iconColor,
+                                color: colors.iconBackground,
                                 size: 22,
                               ),
                               const SizedBox(width: 12),
@@ -312,7 +448,7 @@ class _UserFormPageState extends State<UserFormPage> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      "Vincular a Miembro",
+                                      'Vincular a Miembro (Buscar mínimo $_minSearchChars letras)',
                                       style: TextStyle(
                                         fontSize: 11,
                                         color: colors.text.withValues(
@@ -323,17 +459,17 @@ class _UserFormPageState extends State<UserFormPage> {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      selectedMember != null
-                                          ? "${selectedMember['firstName']} ${selectedMember['lastName']}"
-                                          : "Toca para buscar y seleccionar...",
+                                      _selectedMemberId != null
+                                          ? _selectedMemberLabel
+                                          : 'Toca para buscar en el directorio...',
                                       style: TextStyle(
                                         fontSize: 14,
-                                        color: selectedMember != null
+                                        color: _selectedMemberId != null
                                             ? colors.text
                                             : colors.text.withValues(
                                                 alpha: 0.5,
                                               ),
-                                        fontWeight: selectedMember != null
+                                        fontWeight: _selectedMemberId != null
                                             ? FontWeight.w600
                                             : FontWeight.normal,
                                       ),
@@ -351,82 +487,71 @@ class _UserFormPageState extends State<UserFormPage> {
                           ),
                         ),
                       ),
-                      if (_selectedMemberId == null)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 12, top: 4),
-                          child: Text(
-                            "Requerido",
-                            style: TextStyle(
-                              color: colors.errorColor,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
                       const SizedBox(height: 15),
                     ],
-
                     AppTextField(
                       controller: _usernameCtrl,
-                      label: "Nombre de Usuario (Login)",
+                      label: 'Nombre de Usuario (Login)',
                       prefixIcon: Icons.account_circle,
-                      validator: (v) => v!.isEmpty ? "Requerido" : null,
+                      validator: (v) =>
+                          (v == null || v.trim().isEmpty) ? 'Requerido' : null,
                     ),
-
                     AppTextField(
                       controller: _passwordCtrl,
                       isPassword: true,
                       label: isEditing
-                          ? "Nueva Contraseña (Opcional)"
-                          : "Contraseña",
+                          ? 'Nueva Contraseña (Opcional)'
+                          : 'Contraseña',
                       prefixIcon: Icons.lock,
                       validator: (v) {
                         if (!isEditing && (v == null || v.isEmpty)) {
-                          return "Requerido";
+                          return 'Requerido';
                         }
                         if (v != null && v.isNotEmpty && v.length < 6) {
-                          return "Mínimo 6 caracteres";
+                          return 'Mínimo 6 caracteres';
                         }
                         return null;
                       },
                     ),
-                    if (isEditing)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 4.0, bottom: 10.0),
-                        child: Text(
-                          "Deje en blanco para mantener la contraseña actual.",
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: colors.text.withValues(alpha: 0.5),
-                          ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'Exigir cambio de contraseña al ingresar',
+                        style: TextStyle(color: colors.text, fontSize: 14),
+                      ),
+                      subtitle: Text(
+                        'Útil cuando entregas una clave temporal al usuario.',
+                        style: TextStyle(
+                          color: colors.text.withValues(alpha: 0.6),
+                          fontSize: 12,
                         ),
                       ),
-
+                      value: _mustChangePassword,
+                      activeThumbColor: colors.iconBackground,
+                      onChanged: (val) =>
+                          setState(() => _mustChangePassword = val),
+                    ),
                     const Divider(height: 20),
-
-                    Text("Nivel de Permisos", style: sectionTitleStyle),
+                    Text('Nivel de Permisos', style: sectionTitleStyle),
                     const SizedBox(height: 15),
-
                     AppDropdown<int>(
                       value: _selectedRoleId,
-                      label: "Rol del Sistema",
+                      label: 'Rol del Sistema',
                       items: _availableSystemRoles.map<DropdownMenuItem<int>>((
                         roleItem,
                       ) {
                         return DropdownMenuItem<int>(
-                          value: roleItem['id'],
-                          child: Text(roleItem['name']),
+                          value: roleItem['id'] as int,
+                          child: Text((roleItem['name'] ?? '').toString()),
                         );
                       }).toList(),
                       onChanged: (val) => setState(() => _selectedRoleId = val),
-                      validator: (v) => v == null ? "Requerido" : null,
+                      validator: (v) => v == null ? 'Requerido' : null,
                     ),
-
                     if (isEditing) ...[
                       const Divider(height: 20),
-
-                      Text("Estado de la Cuenta", style: sectionTitleStyle),
+                      Text('Estado de la Cuenta', style: sectionTitleStyle),
                       const SizedBox(height: 15),
-
                       Card(
                         color: colors.cardBackground,
                         shape: RoundedRectangleBorder(
@@ -434,26 +559,9 @@ class _UserFormPageState extends State<UserFormPage> {
                           side: BorderSide(color: colors.cardBorder),
                         ),
                         elevation: 0,
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 8,
-                          ),
-                          leading: Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: colors.iconBackground,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: colors.iconBorder),
-                            ),
-                            child: Icon(
-                              _isActive ? Icons.check_circle : Icons.block,
-                              color: colors.iconColor,
-                              size: 20,
-                            ),
-                          ),
+                        child: SwitchListTile(
                           title: Text(
-                            _isActive ? "Usuario Activo" : "Usuario Suspendido",
+                            _isActive ? 'Usuario Activo' : 'Usuario Suspendido',
                             style: TextStyle(
                               color: colors.text,
                               fontWeight: FontWeight.bold,
@@ -461,31 +569,18 @@ class _UserFormPageState extends State<UserFormPage> {
                           ),
                           subtitle: Text(
                             _isActive
-                                ? "Puede iniciar sesión en el sistema"
-                                : "El acceso se encuentra bloqueado",
+                                ? 'Puede iniciar sesión en el sistema'
+                                : 'El acceso se encuentra bloqueado',
                             style: TextStyle(
                               color: colors.text.withValues(alpha: 0.7),
                             ),
                           ),
-                          trailing: Switch(
-                            value: _isActive,
-                            activeThumbColor: colors.iconBackground,
-                            inactiveThumbColor: colors.text.withValues(
-                              alpha: 0.5,
-                            ),
-                            activeTrackColor: colors.iconBackground.withValues(
-                              alpha: 0.5,
-                            ),
-                            inactiveTrackColor: colors.text.withValues(
-                              alpha: 0.2,
-                            ),
-                            onChanged: (val) => setState(() => _isActive = val),
-                          ),
+                          value: _isActive,
+                          activeThumbColor: colors.iconBackground,
+                          onChanged: (val) => setState(() => _isActive = val),
                         ),
                       ),
-
-                      const SizedBox(height: 30),
-
+                      const SizedBox(height: 24),
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.all(12),
@@ -498,7 +593,7 @@ class _UserFormPageState extends State<UserFormPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              "Información de Auditoría",
+                              'Información de Auditoría',
                               style: TextStyle(
                                 fontWeight: FontWeight.bold,
                                 fontSize: 12,
@@ -508,7 +603,7 @@ class _UserFormPageState extends State<UserFormPage> {
                             const SizedBox(height: 5),
                             if (_isDeleted)
                               Text(
-                                "⚠️ ESTA CUENTA ESTÁ MARCADA COMO ELIMINADA",
+                                'ESTA CUENTA ESTÁ MARCADA COMO ELIMINADA',
                                 style: TextStyle(
                                   color: colors.errorColor,
                                   fontWeight: FontWeight.bold,
@@ -517,14 +612,14 @@ class _UserFormPageState extends State<UserFormPage> {
                               ),
                             const SizedBox(height: 5),
                             Text(
-                              "Creado por: ${_createdBy ?? '-'} el ${_createdDate ?? '-'}",
+                              'Creado por: ${_createdBy ?? '-'} el ${_createdDate ?? '-'}',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: colors.text.withValues(alpha: 0.8),
                               ),
                             ),
                             Text(
-                              "Modificado por: ${_lastModifiedBy ?? '-'} el ${_lastModifiedDate ?? '-'}",
+                              'Modificado por: ${_lastModifiedBy ?? '-'} el ${_lastModifiedDate ?? '-'}',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: colors.text.withValues(alpha: 0.8),
@@ -539,195 +634,6 @@ class _UserFormPageState extends State<UserFormPage> {
                 ),
               ),
             ),
-    );
-  }
-}
-
-// ============================================================================
-// 🔥 COMPONENTE MODAL: BUSCADOR DE MIEMBROS CON LÍMITE DE 6 RESULTADOS
-// ============================================================================
-class _MemberSearchModal extends StatefulWidget {
-  final List<dynamic> members;
-  final AppThemeColors colors;
-  final ValueChanged<Map<String, dynamic>> onSelected;
-
-  const _MemberSearchModal({
-    required this.members,
-    required this.colors,
-    required this.onSelected,
-  });
-
-  @override
-  State<_MemberSearchModal> createState() => _MemberSearchModalState();
-}
-
-class _MemberSearchModalState extends State<_MemberSearchModal> {
-  String _query = '';
-  final _searchCtrl = TextEditingController();
-
-  @override
-  Widget build(BuildContext context) {
-    // 1. Filtrar por nombre / apellido
-    final filtered = widget.members.where((m) {
-      final name = "${m['firstName'] ?? ''} ${m['lastName'] ?? ''}"
-          .toLowerCase();
-      return name.contains(_query.toLowerCase());
-    }).toList();
-
-    // 2. 🔥 REGLA DE ORO: Máximo 6 resultados a lo mucho
-    final limitedResults = filtered.take(6).toList();
-
-    return Dialog(
-      backgroundColor: widget.colors.cardBackground,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: widget.colors.cardBorder),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  "Buscar Miembro",
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                    color: widget.colors.text,
-                  ),
-                ),
-                IconButton(
-                  icon: Icon(Icons.close, color: widget.colors.text),
-                  onPressed: () => Navigator.pop(context),
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-
-            // CAJA DE BÚSQUEDA
-            TextField(
-              controller: _searchCtrl,
-              autofocus: true,
-              style: TextStyle(color: widget.colors.text, fontSize: 14),
-              decoration: InputDecoration(
-                hintText: "Escribe un nombre...",
-                hintStyle: TextStyle(
-                  color: widget.colors.text.withValues(alpha: 0.5),
-                  fontSize: 13,
-                ),
-                prefixIcon: Icon(
-                  Icons.search,
-                  color: widget.colors.iconColor,
-                  size: 20,
-                ),
-                filled: true,
-                fillColor: widget.colors.inputBackground,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(color: widget.colors.cardBorder),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: BorderSide(color: widget.colors.iconBackground),
-                ),
-              ),
-              onChanged: (val) => setState(() => _query = val),
-            ),
-            const SizedBox(height: 12),
-
-            // INDICADOR DE COINCIDENCIAS / AYUDA VISUAL
-            Text(
-              _query.isEmpty
-                  ? "Escriba para filtrar los miembros disponibles:"
-                  : "Mostrando ${limitedResults.length} de ${filtered.length} coincidencias:",
-              style: TextStyle(
-                fontSize: 11,
-                color: widget.colors.text.withValues(alpha: 0.6),
-              ),
-            ),
-            const SizedBox(height: 8),
-
-            // LISTA RESTRINGIDA (MÁXIMO 6)
-            if (limitedResults.isEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 20),
-                child: Center(
-                  child: Text(
-                    "No se encontraron miembros.",
-                    style: TextStyle(
-                      color: widget.colors.text.withValues(alpha: 0.5),
-                      fontSize: 13,
-                    ),
-                  ),
-                ),
-              )
-            else
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  itemCount: limitedResults.length,
-                  separatorBuilder: (_, __) =>
-                      Divider(color: widget.colors.cardBorder, height: 1),
-                  itemBuilder: (ctx, idx) {
-                    final member = limitedResults[idx];
-                    final fullName =
-                        "${member['firstName']} ${member['lastName']}";
-                    final email = member['email'] ?? 'Sin correo';
-
-                    return ListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      leading: CircleAvatar(
-                        radius: 14,
-                        backgroundColor: widget.colors.iconBackground,
-                        child: Text(
-                          fullName.isNotEmpty ? fullName[0].toUpperCase() : '?',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: widget.colors.iconColor,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                      ),
-                      title: Text(
-                        fullName,
-                        style: TextStyle(
-                          color: widget.colors.text,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 13,
-                        ),
-                      ),
-                      subtitle: Text(
-                        email,
-                        style: TextStyle(
-                          color: widget.colors.text.withValues(alpha: 0.6),
-                          fontSize: 11,
-                        ),
-                      ),
-                      onTap: () {
-                        widget.onSelected(member);
-                        Navigator.pop(context);
-                      },
-                    );
-                  },
-                ),
-              ),
-          ],
-        ),
-      ),
     );
   }
 }

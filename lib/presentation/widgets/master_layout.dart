@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import '../../core/app_theme_colors.dart';
 import '../../core/system_role_manager.dart';
 import '../../core/user_session.dart';
-import '../../data/services/api_service.dart';
 import '../../data/services/auth_service.dart';
 import '../pages/RegistryEvents/registry_event_list_page.dart';
 import '../pages/RegistryEvents/registry_event_pending_list_page.dart';
@@ -14,6 +13,8 @@ import '../pages/admin/admin_dashboard_page.dart';
 import '../pages/change_password_page.dart';
 import '../pages/login_page.dart';
 import '../pages/settings_page.dart';
+import 'ui_components/app_network_image.dart';
+import 'ui_components/module_help_sheet.dart';
 
 /// Modos de barra superior soportados por MasterLayout.
 enum PageMode { list, form, view }
@@ -39,8 +40,8 @@ class MasterAction {
   });
 }
 
-/// Layout maestro reutilizable que unifica AppBar, búsqueda, ordenamiento, guardado y menú lateral por roles.
-/// Habilita Reportes por nivel jerárquico (canAccessReports) y soporta avatares autenticados de Cloudflare R2.
+/// Layout maestro reutilizable que unifica AppBar, búsqueda, ayuda contextual "?", ordenamiento, guardado y Drawer.
+/// Habilita Reportes por nivel jerárquico (canAccessReports) y usa AppNetworkImage con caché para avatares R2.
 class MasterLayout extends StatefulWidget {
   final String title;
   final Widget child;
@@ -56,7 +57,10 @@ class MasterLayout extends StatefulWidget {
   final Widget? floatingActionButton;
   final List<MasterAction>? customActions;
 
-  /// Inicializa el contenedor maestro de pantalla con sus capacidades de barra y navegación.
+  /// Clave técnica opcional del módulo en ModuleHelps; si se informa, muestra el botón "?" en el AppBar.
+  final String? helpModuleKey;
+
+  /// Inicializa el contenedor maestro de pantalla con sus capacidades de barra, ayuda y navegación.
   const MasterLayout({
     super.key,
     required this.title,
@@ -72,6 +76,7 @@ class MasterLayout extends StatefulWidget {
     this.isSaving = false,
     this.floatingActionButton,
     this.customActions,
+    this.helpModuleKey,
   });
 
   @override
@@ -116,7 +121,7 @@ class _MasterLayoutState extends State<MasterLayout> {
     if (widget.sortOptions == null || widget.sortOptions!.isEmpty) return;
     final colors = Theme.of(context).extension<AppThemeColors>()!;
 
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       backgroundColor: colors.cardBackground,
       shape: const RoundedRectangleBorder(
@@ -209,26 +214,41 @@ class _MasterLayoutState extends State<MasterLayout> {
     widget.onSort?.call(val, asc);
   }
 
-  /// Construye el Scaffold unificado con AppBar contextual, Drawer en vistas de lista y contenido hijo.
+  /// Construye el Scaffold unificado con AppBar contextual, botón de ayuda "?", Drawer y contenido hijo.
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
     final List<Widget> appBarActions = [];
 
-    if (widget.mode == PageMode.list) {
-      if (widget.enableSearch) {
-        appBarActions.add(
-          IconButton(
-            onPressed: _toggleSearch,
-            icon: Icon(
-              _isSearching ? Icons.close : Icons.search,
-              color: colors.text,
-            ),
-            tooltip: _isSearching ? "Cerrar" : "Buscar",
+    if (widget.mode == PageMode.list && widget.enableSearch) {
+      appBarActions.add(
+        IconButton(
+          onPressed: _toggleSearch,
+          icon: Icon(
+            _isSearching ? Icons.close : Icons.search,
+            color: colors.text,
           ),
-        );
-      }
+          tooltip: _isSearching ? "Cerrar" : "Buscar",
+        ),
+      );
+    }
 
+    final hasHelp =
+        !_isSearching &&
+        widget.helpModuleKey != null &&
+        widget.helpModuleKey!.trim().isNotEmpty;
+    if (hasHelp) {
+      appBarActions.add(
+        IconButton(
+          onPressed: () =>
+              ModuleHelpSheet.show(context, widget.helpModuleKey!.trim()),
+          icon: Icon(Icons.help_outline, color: colors.text),
+          tooltip: "Ayuda rápida",
+        ),
+      );
+    }
+
+    if (widget.mode == PageMode.list) {
       final bool hasAdd = !_isSearching && widget.onAdd != null;
       final bool hasSort = !_isSearching && widget.enableSort;
       final bool hasCustom =
@@ -386,10 +406,6 @@ class _MasterLayoutState extends State<MasterLayout> {
         ? currentUser!.fullName
         : 'Usuario';
     final String username = currentUser?.username ?? 'user';
-    final String? resolvedPhotoUrl = ApiService.resolveMediaUrl(
-      currentUser?.photoUrl,
-    );
-    final String token = currentUser?.token ?? '';
     final String role = session.role ?? 'Invitado';
     final bool canAccessReports = currentUser?.canAccessReports == true;
     final authService = AuthService();
@@ -414,11 +430,22 @@ class _MasterLayoutState extends State<MasterLayout> {
                 fontSize: 12,
               ),
             ),
-            currentAccountPicture: _buildDrawerAvatar(
-              fullName: fullName,
-              resolvedPhotoUrl: resolvedPhotoUrl,
-              token: token,
-              colors: colors,
+            currentAccountPicture: ClipOval(
+              child: AppNetworkImage(
+                imageUrl: currentUser?.photoUrl,
+                fit: BoxFit.cover,
+                fallback: CircleAvatar(
+                  backgroundColor: colors.iconColor,
+                  child: Text(
+                    fullName.isNotEmpty ? fullName[0].toUpperCase() : "U",
+                    style: TextStyle(
+                      fontSize: 24,
+                      color: colors.iconBackground,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+              ),
             ),
             decoration: BoxDecoration(color: colors.iconBackground),
           ),
@@ -583,45 +610,6 @@ class _MasterLayoutState extends State<MasterLayout> {
           ),
           const SizedBox(height: 20),
         ],
-      ),
-    );
-  }
-
-  /// Pinta el avatar circular del usuario en el Drawer enviando Authorization Bearer si la foto vive en R2 privado.
-  Widget _buildDrawerAvatar({
-    required String fullName,
-    required String? resolvedPhotoUrl,
-    required String token,
-    required AppThemeColors colors,
-  }) {
-    final fallback = CircleAvatar(
-      backgroundColor: colors.iconColor,
-      child: Text(
-        fullName.isNotEmpty ? fullName[0].toUpperCase() : "U",
-        style: TextStyle(
-          fontSize: 24,
-          color: colors.iconBackground,
-          fontWeight: FontWeight.bold,
-        ),
-      ),
-    );
-
-    if (resolvedPhotoUrl == null || resolvedPhotoUrl.isEmpty) return fallback;
-
-    final headers =
-        ApiService.isPrivateMediaUrl(resolvedPhotoUrl) && token.isNotEmpty
-        ? {'Authorization': 'Bearer $token'}
-        : null;
-
-    return ClipOval(
-      child: Container(
-        color: colors.iconColor,
-        child: Image.network(
-          resolvedPhotoUrl,
-          headers: headers,
-          fit: BoxFit.cover,
-          errorBuilder: (_, _, _) => fallback,
-        ),
       ),
     );
   }

@@ -1,15 +1,16 @@
-// ... [MANTÉN TUS IMPORTS Y LA CLASE STATEFUL WIDGET IGUAL] ...
 import 'package:flutter/material.dart';
+import '../../../../core/app_theme_colors.dart';
 import '../../../../core/constants/api_constants.dart';
+import '../../../../core/system_role_manager.dart';
+import '../../../../core/user_session.dart';
 import '../../../../data/repositories/generic_repository.dart';
 import '../../../widgets/master_layout.dart';
-import '../../../../core/app_theme_colors.dart'; // <--- LA MOCHILA
-import '../../../../core/system_role_manager.dart'; // <--- MOTOR DE NORMALIZACIÓN
-import '../../../../core/user_session.dart'; // <--- SESIÓN
 import 'report_designer_page.dart';
 import 'report_export_page.dart';
 import 'report_viewer_page.dart';
 
+/// Listado de plantillas del Constructor de Reportes accesible para Admin/SuperAdmin y líderes con canAccessReports.
+/// Permite ejecutar matrices semanales (.xlsx) y gráficas de tendencias, reservando el diseño a administradores.
 class ReportListPage extends StatefulWidget {
   const ReportListPage({super.key});
 
@@ -18,144 +19,113 @@ class ReportListPage extends StatefulWidget {
 }
 
 class _ReportListPageState extends State<ReportListPage> {
-  final _repo = GenericRepository(endpoint: ApiConstants.reports);
+  final GenericRepository _repo = GenericRepository(
+    endpoint: ApiConstants.reports,
+  );
 
   List<dynamic> _allItems = [];
   List<dynamic> _filteredItems = [];
   bool _isLoading = true;
   String _currentQuery = '';
 
+  /// Carga las plantillas de reportes autorizadas al abrir la pantalla.
   @override
   void initState() {
     super.initState();
     _loadData();
   }
 
+  /// Obtiene GET /api/reports desde el servidor y actualiza la lista filtrada.
   Future<void> _loadData() async {
     try {
       final data = await _repo.getAll();
-      if (mounted) {
-        setState(() {
-          _allItems = (data is List) ? data : [];
-          _applyFilters();
-          _isLoading = false;
-        });
-      }
-    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _allItems = data;
+        _applyFilters();
+        _isLoading = false;
+      });
+    } catch (_) {
       if (mounted) setState(() => _isLoading = false);
     }
   }
 
+  /// Filtra localmente por nombre o descripción de la plantilla.
   void _applyFilters() {
-    List<dynamic> temp = _allItems;
-    if (_currentQuery.isNotEmpty) {
-      final lower = _currentQuery.toLowerCase();
-      temp = _allItems.where((item) {
-        final name = (item['name'] ?? '').toString().toLowerCase();
-        final desc = (item['description'] ?? '').toString().toLowerCase();
-        return name.contains(lower) || desc.contains(lower);
-      }).toList();
+    if (_currentQuery.trim().isEmpty) {
+      _filteredItems = List<dynamic>.from(_allItems);
+      return;
     }
-    setState(() => _filteredItems = temp);
+
+    final lower = _currentQuery.trim().toLowerCase();
+    _filteredItems = _allItems.where((item) {
+      if (item is! Map) return false;
+      final name = (item['name'] ?? '').toString().toLowerCase();
+      final desc = (item['description'] ?? '').toString().toLowerCase();
+      return name.contains(lower) || desc.contains(lower);
+    }).toList();
   }
 
+  /// Abre el diseñador de plantillas para crear o editar y refresca al volver.
   Future<void> _navigateToDesigner([Map<String, dynamic>? item]) async {
-    final result = await Navigator.push(
+    final result = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
         builder: (_) => ReportDesignerPage(existingReport: item),
       ),
     );
-    if (result == true) _loadData();
+    if (result == true && mounted) _loadData();
   }
 
+  /// Abre la consola de exportación tabular (.xlsx) validando que la plantilla esté activa.
   Future<void> _navigateToExporter(Map<String, dynamic> item) async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-    final bool isDeleted = item['isDeleted'] ?? false;
-    if (isDeleted) {
+    if (item['isDeleted'] == true) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            "Restaure la plantilla para exportar.",
-            style: TextStyle(color: colors.text),
+          content: const Text(
+            'Restaure la plantilla para exportar.',
+            style: TextStyle(color: Colors.white),
           ),
           backgroundColor: colors.warningColor,
         ),
       );
       return;
     }
+
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => ReportExportPage(reportData: item)),
     );
   }
 
+  /// Abre la vista gráfica de tendencias validando que la plantilla esté activa.
   Future<void> _navigateToViewer(Map<String, dynamic> item) async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-    final bool isDeleted = item['isDeleted'] ?? false;
-    if (isDeleted) {
+    if (item['isDeleted'] == true) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            "Restaure la plantilla para visualizar.",
-            style: TextStyle(color: colors.text),
+          content: const Text(
+            'Restaure la plantilla para visualizar.',
+            style: TextStyle(color: Colors.white),
           ),
           backgroundColor: colors.warningColor,
         ),
       );
       return;
     }
+
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => ReportViewerPage(reportData: item)),
     );
   }
 
+  /// Elimina o restaura lógicamente una plantilla de reporte (exclusivo de SuperAdmin).
   Future<void> _toggleDeleteStatus(Map<String, dynamic> item) async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-    final bool isDeleted = item['isDeleted'] ?? false;
-    final int id = item['id'];
-
-    final title = isDeleted ? "¿Restaurar Plantilla?" : "¿Eliminar Plantilla?";
-    final msg = isDeleted
-        ? "La plantilla volverá a estar disponible."
-        : "Esta acción inhabilitará la plantilla, pero NO los datos almacenados.";
-
-    bool confirm =
-        await showDialog(
-          context: context,
-          builder: (c) => AlertDialog(
-            backgroundColor: colors.cardBackground,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-              side: BorderSide(color: colors.cardBorder),
-            ),
-            title: Text(title, style: TextStyle(color: colors.text)),
-            content: Text(
-              msg,
-              style: TextStyle(color: colors.text.withValues(alpha: 0.8)),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(c, false),
-                child: Text("Cancelar", style: TextStyle(color: colors.text)),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(c, true),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: colors.buttonBackground,
-                ),
-                child: Text(
-                  isDeleted ? "Restaurar" : "Eliminar",
-                  style: TextStyle(color: colors.buttonText),
-                ),
-              ),
-            ],
-          ),
-        ) ??
-        false;
-
-    if (!confirm) return;
+    final bool isDeleted = item['isDeleted'] == true;
+    final int id = item['id'] as int;
 
     setState(() => _isLoading = true);
     try {
@@ -166,333 +136,249 @@ class _ReportListPageState extends State<ReportListPage> {
       }
       await _loadData();
     } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() => _isLoading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              e.toString().replaceAll('Exception: ', ''),
+              style: const TextStyle(color: Colors.white),
+            ),
+            backgroundColor: colors.errorColor,
+          ),
+        );
+      }
     }
   }
 
+  /// Construye el listado de plantillas con accesos directos a Excel (.xlsx), Tendencias y ayuda "?".
   @override
   Widget build(BuildContext context) {
-    // 🔥 MAGIA DE NORMALIZACIÓN APLICADA (Oculta botones de Diseño a usuarios "Report")
-    final normalizedRole = SystemRoles.normalize(UserSession().role);
-    final isAdmin =
-        normalizedRole == SystemRoles.superAdmin ||
-        normalizedRole == SystemRoles.admin;
+    final isAdmin = SystemRoles.isAdminOrSuper(UserSession().role);
+    final isSuperAdmin = SystemRoles.isSuperAdmin(UserSession().role);
     final colors = Theme.of(context).extension<AppThemeColors>()!;
 
     return MasterLayout(
-      title: "Reportes Disponibles",
+      title: 'Reportes y Tendencias',
       mode: PageMode.list,
       enableSearch: true,
-      onSearch: (q) {
+      onSearch: (q) => setState(() {
         _currentQuery = q;
         _applyFilters();
-      },
-      // Solo Admin/SuperAdmin puede crear nuevos reportes
+      }),
       onAdd: isAdmin ? () => _navigateToDesigner() : null,
-
+      helpModuleKey: 'reports_list',
       child: _isLoading
           ? Center(
               child: CircularProgressIndicator(color: colors.iconBackground),
             )
-          : _filteredItems.isEmpty
-          ? Center(
-              child: Text(
-                "No hay plantillas de reportes",
-                style: TextStyle(color: colors.text),
-              ),
-            )
-          : ListView.builder(
-              padding: const EdgeInsets.all(12),
-              itemCount: _filteredItems.length,
-              itemBuilder: (context, index) {
-                final item = _filteredItems[index];
-                final bool isDeleted = item['isDeleted'] ?? false;
-                final bool isActive = !isDeleted;
-
-                return Card(
-                  elevation: 2,
-                  margin: const EdgeInsets.only(bottom: 12),
-                  color: colors.cardBackground,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    side: BorderSide(color: colors.cardBorder, width: 1.5),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(12.0),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+          : RefreshIndicator(
+              onRefresh: _loadData,
+              color: colors.iconBackground,
+              child: _filteredItems.isEmpty
+                  ? ListView(
                       children: [
-                        // ICONO Y ESTADO
-                        Column(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: colors.iconBackground,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: colors.iconBorder),
-                              ),
-                              child: Icon(
-                                Icons.table_chart,
-                                color: colors.iconColor,
-                                size: 20,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 4,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color:
-                                    (isActive
-                                            ? colors.successColor
-                                            : colors.errorColor)
-                                        .withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(4),
-                                border: Border.all(
-                                  color:
-                                      (isActive
-                                              ? colors.successColor
-                                              : colors.errorColor)
-                                          .withValues(alpha: 0.3),
-                                ),
-                              ),
-                              child: Text(
-                                isActive ? "ACTIVO" : "INACT.",
-                                style: TextStyle(
-                                  fontSize: 8,
-                                  fontWeight: FontWeight.bold,
-                                  color: isActive
-                                      ? colors.successColor
-                                      : colors.errorColor,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(width: 15),
-
-                        // INFO Y KEBAB
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      item['name'] ?? 'Sin Nombre',
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 16,
-                                        color: isActive
-                                            ? colors.text
-                                            : colors.text.withValues(
-                                                alpha: 0.5,
-                                              ),
-                                        decoration: isDeleted
-                                            ? TextDecoration.lineThrough
-                                            : null,
-                                      ),
-                                    ),
-                                  ),
-                                  // MENU 3 PUNTOS
-                                  SizedBox(
-                                    width: 24,
-                                    height: 24,
-                                    child: PopupMenuButton<String>(
-                                      color: colors.cardBackground,
-                                      padding: EdgeInsets.zero,
-                                      icon: Icon(
-                                        Icons.more_vert,
-                                        size: 20,
-                                        color: colors.text.withValues(
-                                          alpha: 0.7,
-                                        ),
-                                      ),
-                                      onSelected: (val) {
-                                        if (val == 'export') {
-                                          _navigateToExporter(item);
-                                        }
-                                        if (val == 'view') {
-                                          _navigateToViewer(item);
-                                        }
-                                        if (val == 'edit') {
-                                          _navigateToDesigner(item);
-                                        }
-                                        if (val == 'toggle') {
-                                          _toggleDeleteStatus(item);
-                                        }
-                                      },
-                                      itemBuilder: (ctx) => [
-                                        if (isActive)
-                                          PopupMenuItem(
-                                            value: 'export',
-                                            child: Row(
-                                              children: [
-                                                Container(
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color:
-                                                        colors.iconBackground,
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: colors.iconBorder,
-                                                    ),
-                                                  ),
-                                                  child: Icon(
-                                                    Icons.download,
-                                                    size: 12,
-                                                    color: colors.iconColor,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  "Exportar CSV",
-                                                  style: TextStyle(
-                                                    color: colors.text,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        if (isActive)
-                                          PopupMenuItem(
-                                            value: 'view',
-                                            child: Row(
-                                              children: [
-                                                Container(
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color:
-                                                        colors.iconBackground,
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: colors.iconBorder,
-                                                    ),
-                                                  ),
-                                                  child: Icon(
-                                                    Icons.bar_chart,
-                                                    size: 12,
-                                                    color: colors.iconColor,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  "Ver Gráficas",
-                                                  style: TextStyle(
-                                                    color: colors.text,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        if (isActive &&
-                                            isAdmin) // <--- OCULTO SI NO ES ADMIN
-                                          PopupMenuItem(
-                                            value: 'edit',
-                                            child: Row(
-                                              children: [
-                                                Container(
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color:
-                                                        colors.iconBackground,
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: colors.iconBorder,
-                                                    ),
-                                                  ),
-                                                  child: Icon(
-                                                    Icons.edit,
-                                                    size: 12,
-                                                    color: colors.iconColor,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  "Editar Diseño",
-                                                  style: TextStyle(
-                                                    color: colors.text,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        if (isAdmin) // <--- OCULTO SI NO ES ADMIN
-                                          PopupMenuItem(
-                                            value: 'toggle',
-                                            child: Row(
-                                              children: [
-                                                Container(
-                                                  padding: const EdgeInsets.all(
-                                                    4,
-                                                  ),
-                                                  decoration: BoxDecoration(
-                                                    color:
-                                                        colors.iconBackground,
-                                                    shape: BoxShape.circle,
-                                                    border: Border.all(
-                                                      color: colors.iconBorder,
-                                                    ),
-                                                  ),
-                                                  child: Icon(
-                                                    isDeleted
-                                                        ? Icons.restore
-                                                        : Icons.delete_outline,
-                                                    size: 12,
-                                                    color: colors.iconColor,
-                                                  ),
-                                                ),
-                                                const SizedBox(width: 8),
-                                                Text(
-                                                  isDeleted
-                                                      ? "Restaurar"
-                                                      : "Eliminar",
-                                                  style: TextStyle(
-                                                    color: colors.text,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 6),
-                              Text(
-                                item['description'] != null &&
-                                        item['description']
-                                            .toString()
-                                            .isNotEmpty
-                                    ? item['description']
-                                    : "Plantilla de Exportación",
-                                style: TextStyle(
-                                  color: colors.text.withValues(alpha: 0.7),
-                                  fontSize: 13,
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ],
+                        const SizedBox(height: 110),
+                        Center(
+                          child: Text(
+                            'No hay plantillas de reportes disponibles.',
+                            style: TextStyle(color: colors.text),
                           ),
                         ),
                       ],
+                    )
+                  : ListView.builder(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _filteredItems.length,
+                      itemBuilder: (context, index) {
+                        final item = Map<String, dynamic>.from(
+                          _filteredItems[index] as Map,
+                        );
+                        final name = (item['name'] ?? 'Sin Nombre').toString();
+                        final desc = (item['description'] ?? '').toString();
+                        final bool isDeleted = item['isDeleted'] == true;
+
+                        return Card(
+                          elevation: 2,
+                          margin: const EdgeInsets.only(bottom: 12),
+                          color: colors.cardBackground,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            side: BorderSide(
+                              color: isDeleted
+                                  ? colors.errorColor
+                                  : colors.cardBorder,
+                              width: 1.5,
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    CircleAvatar(
+                                      backgroundColor: colors.iconBackground,
+                                      child: Icon(
+                                        Icons.bar_chart,
+                                        color: colors.iconColor,
+                                        size: 20,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            name,
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 16,
+                                              color: isDeleted
+                                                  ? colors.text.withValues(
+                                                      alpha: 0.5,
+                                                    )
+                                                  : colors.text,
+                                              decoration: isDeleted
+                                                  ? TextDecoration.lineThrough
+                                                  : null,
+                                            ),
+                                          ),
+                                          if (desc.trim().isNotEmpty)
+                                            Padding(
+                                              padding: const EdgeInsets.only(
+                                                top: 4,
+                                              ),
+                                              child: Text(
+                                                desc,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  color: colors.text.withValues(
+                                                    alpha: 0.7,
+                                                  ),
+                                                ),
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                                    if (isAdmin && (!isDeleted || isSuperAdmin))
+                                      PopupMenuButton<String>(
+                                        color: colors.cardBackground,
+                                        icon: Icon(
+                                          Icons.more_vert,
+                                          size: 20,
+                                          color: colors.text.withValues(
+                                            alpha: 0.7,
+                                          ),
+                                        ),
+                                        onSelected: (val) {
+                                          if (val == 'edit') {
+                                            _navigateToDesigner(item);
+                                          }
+                                          if (val == 'toggle') {
+                                            _toggleDeleteStatus(item);
+                                          }
+                                        },
+                                        itemBuilder: (_) => [
+                                          if (!isDeleted)
+                                            PopupMenuItem(
+                                              value: 'edit',
+                                              child: Row(
+                                                children: [
+                                                  Icon(
+                                                    Icons.edit,
+                                                    size: 16,
+                                                    color:
+                                                        colors.iconBackground,
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    'Editar plantilla',
+                                                    style: TextStyle(
+                                                      color: colors.text,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          if (isSuperAdmin)
+                                            PopupMenuItem(
+                                              value: 'toggle',
+                                              child: Row(
+                                                children: [
+                                                  Icon(
+                                                    isDeleted
+                                                        ? Icons.restore
+                                                        : Icons.delete_outline,
+                                                    size: 16,
+                                                    color: isDeleted
+                                                        ? colors.successColor
+                                                        : colors.errorColor,
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Text(
+                                                    isDeleted
+                                                        ? 'Restaurar'
+                                                        : 'Eliminar',
+                                                    style: TextStyle(
+                                                      color: colors.text,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton.icon(
+                                        onPressed: isDeleted
+                                            ? null
+                                            : () => _navigateToExporter(item),
+                                        icon: const Icon(
+                                          Icons.table_chart,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Matriz / .xlsx'),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: ElevatedButton.icon(
+                                        onPressed: isDeleted
+                                            ? null
+                                            : () => _navigateToViewer(item),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor:
+                                              colors.buttonBackground,
+                                          foregroundColor: colors.buttonText,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.show_chart,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Tendencias'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                );
-              },
             ),
     );
   }

@@ -1,21 +1,24 @@
 import 'dart:convert';
-import 'dart:ui' as ui;
-import 'package:flutter/rendering.dart';
-import 'package:flutter/material.dart';
-import 'package:fl_chart/fl_chart.dart';
-import 'package:intl/intl.dart';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:file_saver/file_saver.dart';
-
-import '../../../../data/services/api_service.dart';
-import '../../../../core/constants/api_constants.dart';
-import '../../../widgets/master_layout.dart';
+import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:intl/intl.dart';
 import '../../../../core/app_theme_colors.dart';
+import '../../../../core/constants/api_constants.dart';
+import '../../../../data/services/api_service.dart';
+import '../../../widgets/master_layout.dart';
 import '../../../widgets/ui_components/app_inputs.dart';
 import '../../../widgets/ui_components/organization_structure_selector.dart';
 
+/// Visor de gráficas de tendencias semanales en barras agrupadas con exportación PNG de alta resolución.
+/// Fija la leyenda de métricas fuera del scroll horizontal y formatea todos los indicadores en enteros puros.
 class ReportViewerPage extends StatefulWidget {
   final Map<String, dynamic> reportData;
+
+  /// Inicializa el visor gráfico con la plantilla de reporte seleccionada.
   const ReportViewerPage({super.key, required this.reportData});
 
   @override
@@ -23,7 +26,23 @@ class ReportViewerPage extends StatefulWidget {
 }
 
 class _ReportViewerPageState extends State<ReportViewerPage> {
-  final _api = ApiService();
+  static const List<Color> _barColors = [
+    Colors.blueAccent,
+    Colors.orangeAccent,
+    Colors.greenAccent,
+    Colors.redAccent,
+    Colors.purpleAccent,
+    Colors.tealAccent,
+  ];
+
+  final ApiService _api = ApiService();
+  final GlobalKey _chartKey = GlobalKey();
+  final TextEditingController _startDateCtrl = TextEditingController(
+    text: 'Desde inicio',
+  );
+  final TextEditingController _endDateCtrl = TextEditingController(
+    text: 'Hasta hoy',
+  );
 
   DateTime? _startDate;
   DateTime? _endDate;
@@ -34,69 +53,73 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
   List<dynamic> _chartData = [];
   List<String> _uniqueMetrics = [];
 
-  // 🔥 Llave global para identificar qué parte de la pantalla vamos a convertir en imagen
-  final GlobalKey _chartKey = GlobalKey();
-
-  final List<Color> _barColors = [
-    Colors.blueAccent,
-    Colors.orangeAccent,
-    Colors.greenAccent,
-    Colors.redAccent,
-    Colors.purpleAccent,
-    Colors.tealAccent,
-  ];
-
+  /// Carga el árbol de estructuras visibles para filtrar las tendencias por sede o red.
   @override
   void initState() {
     super.initState();
     _loadStructures();
   }
 
+  /// Libera los controladores de fecha al cerrar la pantalla de tendencias.
+  @override
+  void dispose() {
+    _startDateCtrl.dispose();
+    _endDateCtrl.dispose();
+    super.dispose();
+  }
+
+  /// Consulta las estructuras activas permitidas para el usuario autenticado.
   Future<void> _loadStructures() async {
     try {
       final res = await _api.get(ApiConstants.organizationStructures);
       if (mounted) {
         setState(() {
-          _structures = (res is List)
-              ? res.where((e) => e['isDeleted'] != true).toList()
+          _structures = res is List
+              ? res.where((e) => e is Map && e['isDeleted'] != true).toList()
               : [];
         });
       }
     } catch (_) {}
   }
 
+  /// Abre el selector de fecha inicial o final adaptado al tema dinámico.
   Future<void> _pickDate(bool isStart) async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-    final date = await showDatePicker(
+    final picked = await showDatePicker(
       context: context,
-      initialDate: DateTime.now(),
+      initialDate: (isStart ? _startDate : _endDate) ?? DateTime.now(),
       firstDate: DateTime(2020),
-      lastDate: DateTime.now(),
-      builder: (context, child) {
-        return Theme(
-          data: Theme.of(context).copyWith(
-            colorScheme: ColorScheme.light(
-              primary: colors.iconBackground,
-              onPrimary: colors.iconColor,
-              surface: colors.cardBackground,
-              onSurface: colors.text,
-            ),
+      lastDate: DateTime.now().add(const Duration(days: 365)),
+      builder: (context, child) => Theme(
+        data: Theme.of(context).copyWith(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: colors.iconBackground,
+            primary: colors.iconBackground,
+            onPrimary: colors.iconColor,
+            surface: colors.cardBackground,
+            onSurface: colors.text,
+            brightness: colors.brightness,
           ),
-          child: child!,
-        );
-      },
+        ),
+        child: child!,
+      ),
     );
-    if (date != null) {
+
+    if (picked != null && mounted) {
+      final formatted = DateFormat('yyyy-MM-dd').format(picked);
       setState(() {
         if (isStart) {
-          _startDate = date;
+          _startDate = picked;
+          _startDateCtrl.text = formatted;
         } else {
-          _endDate = date;
+          _endDate = picked;
+          _endDateCtrl.text = formatted;
         }
       });
     }
   }
 
+  /// Consulta POST /api/reports/generate-chart y extrae la lista ordenada de métricas enteras.
   Future<void> _fetchChartData() async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
     dynamic configRaw = widget.reportData['configuration'];
@@ -104,15 +127,16 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
 
     if (configRaw is String) {
       try {
-        configMap = jsonDecode(configRaw);
+        final decoded = jsonDecode(configRaw);
+        if (decoded is Map) configMap = Map<String, dynamic>.from(decoded);
       } catch (_) {}
     } else if (configRaw is Map) {
       configMap = Map<String, dynamic>.from(configRaw);
     }
 
-    final int? recordTypeId = configMap['recordTypeId'];
-    final List<String>? selectedColumns = configMap['selectedColumns'] != null
-        ? List<String>.from(configMap['selectedColumns'])
+    final int? recordTypeId = configMap['recordTypeId'] as int?;
+    final List<String>? selectedColumns = configMap['selectedColumns'] is List
+        ? List<String>.from(configMap['selectedColumns'] as List)
         : null;
 
     if (recordTypeId == null ||
@@ -120,9 +144,9 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
         selectedColumns.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            "Plantilla incompleta.",
-            style: TextStyle(color: colors.text),
+          content: const Text(
+            'Plantilla incompleta.',
+            style: TextStyle(color: Colors.white),
           ),
           backgroundColor: colors.warningColor,
         ),
@@ -138,36 +162,41 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
 
     try {
       final payload = {
-        "recordTypeId": recordTypeId,
-        "startDate": _startDate?.toIso8601String(),
-        "endDate": _endDate?.toIso8601String(),
-        "structureId": _selectedStructureId,
-        "selectedColumns": selectedColumns,
+        'recordTypeId': recordTypeId,
+        'startDate': _startDate?.toIso8601String(),
+        'endDate': _endDate?.toIso8601String(),
+        'structureId': _selectedStructureId,
+        'selectedColumns': selectedColumns,
       };
 
       final response = await _api.post(
         '${ApiConstants.reports}/generate-chart',
         payload,
       );
-      final List<dynamic> data = (response is List) ? response : [];
+      final List<dynamic> data = response is List ? response : [];
 
-      if (data.isNotEmpty) {
-        final Set<String> metricKeys = {};
-        for (var group in data) {
-          final Map<String, dynamic> metrics = group['metrics'] ?? {};
-          metricKeys.addAll(metrics.keys);
+      final Set<String> metricKeys = {};
+      for (final group in data) {
+        if (group is Map && group['metrics'] is Map) {
+          metricKeys.addAll(
+            (group['metrics'] as Map).keys.map((k) => k.toString()),
+          );
         }
-        _uniqueMetrics = metricKeys.toList();
       }
 
-      setState(() => _chartData = data);
+      if (mounted) {
+        setState(() {
+          _uniqueMetrics = metricKeys.toList();
+          _chartData = data;
+        });
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              "Error cargando gráfica: $e",
-              style: TextStyle(color: colors.text),
+              'Error cargando gráfica: ${e.toString().replaceAll('Exception: ', '')}',
+              style: const TextStyle(color: Colors.white),
             ),
             backgroundColor: colors.errorColor,
           ),
@@ -178,56 +207,55 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
     }
   }
 
-  // 🔥 EXPORTADOR DE IMAGEN (PNG) DE ALTA RESOLUCIÓN
+  /// Captura el lienzo completo de la gráfica como imagen PNG en alta resolución (pixelRatio 3.0).
   Future<void> _exportChartToPNG() async {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
     if (_chartData.isEmpty) return;
 
     try {
-      // 1. Buscamos el contenedor visual exacto a través de su Key
-      RenderRepaintBoundary boundary =
-          _chartKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      final boundary =
+          _chartKey.currentContext?.findRenderObject()
+              as RenderRepaintBoundary?;
+      if (boundary == null) return;
 
-      // 2. Convertimos el widget en una imagen (pixelRatio 3.0 para que no se pixele al imprimir o hacer zoom)
-      ui.Image image = await boundary.toImage(pixelRatio: 3.0);
-
-      // 3. Pasamos la imagen a bytes en formato PNG
-      ByteData? byteData = await image.toByteData(
+      final ui.Image image = await boundary.toImage(pixelRatio: 3.0);
+      final ByteData? byteData = await image.toByteData(
         format: ui.ImageByteFormat.png,
       );
+      if (byteData == null) return;
 
-      if (byteData != null) {
-        Uint8List pngBytes = byteData.buffer.asUint8List();
-        String fileName =
-            "Grafica_${widget.reportData['name']}_${DateFormat('yyyyMMdd').format(DateTime.now())}";
+      final Uint8List pngBytes = byteData.buffer.asUint8List();
+      final reportName = (widget.reportData['name'] ?? 'Grafica')
+          .toString()
+          .replaceAll(RegExp(r'[^a-zA-Z0-9_]'), '_');
+      final fileName =
+          'Grafica_${reportName}_${DateFormat('yyyyMMdd').format(DateTime.now())}';
 
-        // 4. Lanzamos la ventana nativa para descargar
-        await FileSaver.instance.saveAs(
-          name: fileName,
-          bytes: pngBytes,
-          fileExtension: "png",
-          mimeType: MimeType.png,
-        );
+      await FileSaver.instance.saveAs(
+        name: fileName,
+        bytes: pngBytes,
+        fileExtension: 'png',
+        mimeType: MimeType.png,
+      );
 
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                "¡Gráfica exportada exitosamente!",
-                style: TextStyle(color: colors.text),
-              ),
-              backgroundColor: colors.successColor,
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: const Text(
+              '¡Gráfica PNG exportada exitosamente!',
+              style: TextStyle(color: Colors.white),
             ),
-          );
-        }
+            backgroundColor: colors.successColor,
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              "Error exportando gráfica: $e",
-              style: TextStyle(color: colors.text),
+              'Error exportando gráfica: $e',
+              style: const TextStyle(color: Colors.white),
             ),
             backgroundColor: colors.errorColor,
           ),
@@ -236,30 +264,60 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
     }
   }
 
+  /// Construye la leyenda de colores que permanece fija encima del área de scroll horizontal.
+  Widget _buildLegendWrap(AppThemeColors colors) {
+    return Wrap(
+      spacing: 12,
+      runSpacing: 8,
+      alignment: WrapAlignment.center,
+      children: _uniqueMetrics.asMap().entries.map((entry) {
+        final color = _barColors[entry.key % _barColors.length];
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 12,
+              height: 12,
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(3),
+              ),
+            ),
+            const SizedBox(width: 5),
+            Text(
+              entry.value,
+              style: TextStyle(
+                color: colors.text,
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        );
+      }).toList(),
+    );
+  }
+
+  /// Construye la pantalla de tendencias con leyenda fija fuera del scroll horizontal y gráfica exportable.
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).extension<AppThemeColors>()!;
-
-    // 🔥 CÁLCULO DE ANCHO DINÁMICO PARA EVITAR QUE SE "MUÑUÑE"
-    final double screenWidth = MediaQuery.of(context).size.width;
-    // Cada barra mide 14px + espacio. Calculamos un ancho mínimo por grupo de barras.
-    final double groupWidth = (_uniqueMetrics.length * 18.0) + 50.0;
-    final double calculatedWidth =
-        (_chartData.length * groupWidth) + 80.0; // +80px para el Eje Y
-    // Si lo calculado es menor a la pantalla, usamos la pantalla completa. Si es mayor, se expande.
+    final double screenWidth = MediaQuery.of(context).size.width - 32;
+    final double groupWidth = (_uniqueMetrics.length * 18.0) + 54.0;
+    final double calculatedWidth = (_chartData.length * groupWidth) + 84.0;
     final double chartCanvasWidth = calculatedWidth > screenWidth
         ? calculatedWidth
         : screenWidth;
 
     return MasterLayout(
-      title: "Tendencias de Crecimiento",
+      title: 'Tendencias de Crecimiento',
       mode: PageMode.form,
+      helpModuleKey: 'reports_trends',
       child: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // PANÉL DE FILTROS Y BOTONES
             Card(
               color: colors.cardBackground,
               shape: RoundedRectangleBorder(
@@ -272,7 +330,8 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      widget.reportData['name'] ?? 'Reporte Gráfico',
+                      (widget.reportData['name'] ?? 'Reporte Gráfico')
+                          .toString(),
                       style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.bold,
@@ -283,23 +342,19 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                     OrganizationStructureSelector(
                       value: _selectedStructureId,
                       structures: _structures,
-                      label: "Filtrar por Red / Ministerio",
+                      label: 'Filtrar por Sede / Red / Ministerio',
                       allowNull: true,
-                      nullLabel: "(Todas las Estructuras)",
+                      nullLabel: '(Todas las Estructuras)',
                       onChanged: (val) =>
                           setState(() => _selectedStructureId = val),
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 8),
                     Row(
                       children: [
                         Expanded(
                           child: AppTextField(
-                            controller: TextEditingController(
-                              text: _startDate != null
-                                  ? DateFormat('yyyy-MM-dd').format(_startDate!)
-                                  : "Desde inicio",
-                            ),
-                            label: "Fecha Inicial",
+                            controller: _startDateCtrl,
+                            label: 'Fecha Inicial',
                             readOnly: true,
                             onTap: () => _pickDate(true),
                             prefixIcon: Icons.calendar_today,
@@ -308,12 +363,8 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                         const SizedBox(width: 12),
                         Expanded(
                           child: AppTextField(
-                            controller: TextEditingController(
-                              text: _endDate != null
-                                  ? DateFormat('yyyy-MM-dd').format(_endDate!)
-                                  : "Hasta hoy",
-                            ),
-                            label: "Fecha Final",
+                            controller: _endDateCtrl,
+                            label: 'Fecha Final',
                             readOnly: true,
                             onTap: () => _pickDate(false),
                             prefixIcon: Icons.calendar_today,
@@ -321,14 +372,14 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 10),
                     Row(
                       children: [
                         Expanded(
                           child: ElevatedButton.icon(
                             onPressed: _isLoading ? null : _fetchChartData,
                             icon: const Icon(Icons.show_chart, size: 18),
-                            label: const Text("VER TENDENCIA"),
+                            label: const Text('VER TENDENCIA'),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: colors.buttonBackground,
                               foregroundColor: colors.buttonText,
@@ -342,7 +393,7 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                                 ? null
                                 : _exportChartToPNG,
                             icon: const Icon(Icons.image, size: 18),
-                            label: const Text("DESCARGAR IMAGEN"),
+                            label: const Text('DESCARGAR PNG'),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: colors.successColor,
                               foregroundColor: Colors.white,
@@ -355,9 +406,24 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                 ),
               ),
             ),
-            const SizedBox(height: 20),
-
-            // LIENZO EXPORTABLE CON DOBLE SCROLL (VERTICAL Y HORIZONTAL)
+            const SizedBox(height: 12),
+            if (!_isLoading && _chartData.isNotEmpty) ...[
+              // Leyenda fija fuera del scroll horizontal para mantenerse visible al desplazar semanas.
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.cardBackground,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: colors.cardBorder),
+                ),
+                child: _buildLegendWrap(colors),
+              ),
+              const SizedBox(height: 10),
+            ],
             Expanded(
               child: _isLoading
                   ? Center(
@@ -377,7 +443,8 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            "Seleccione un rango y presione generar para ver las tendencias.",
+                            'Seleccione un rango y presione "VER TENDENCIA" para graficar.',
+                            textAlign: TextAlign.center,
                             style: TextStyle(
                               color: colors.text.withValues(alpha: 0.6),
                             ),
@@ -386,16 +453,13 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                       ),
                     )
                   : SingleChildScrollView(
-                      scrollDirection: Axis
-                          .vertical, // 🔥 Scroll Vertical normal de la página
+                      scrollDirection: Axis.vertical,
                       child: SingleChildScrollView(
-                        scrollDirection: Axis
-                            .horizontal, // 🔥 NUEVO: Scroll Horizontal para la gráfica
+                        scrollDirection: Axis.horizontal,
                         child: RepaintBoundary(
                           key: _chartKey,
                           child: Container(
-                            width:
-                                chartCanvasWidth, // 🔥 LE PASAMOS EL ANCHO MATEMÁTICO DINÁMICO
+                            width: chartCanvasWidth,
                             color: colors.background,
                             padding: const EdgeInsets.all(16.0),
                             child: Column(
@@ -407,49 +471,15 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
                                       .toString()
                                       .toUpperCase(),
                                   style: TextStyle(
-                                    fontSize: 16,
+                                    fontSize: 15,
                                     fontWeight: FontWeight.bold,
                                     color: colors.text,
                                   ),
                                   textAlign: TextAlign.center,
                                 ),
-                                const SizedBox(height: 16),
-                                // LEYENDA DINÁMICA
-                                Wrap(
-                                  spacing: 12,
-                                  runSpacing: 8,
-                                  alignment: WrapAlignment.center,
-                                  children: _uniqueMetrics.asMap().entries.map((
-                                    entry,
-                                  ) {
-                                    final color =
-                                        _barColors[entry.key %
-                                            _barColors.length];
-                                    return Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Container(
-                                          width: 12,
-                                          height: 12,
-                                          color: color,
-                                        ),
-                                        const SizedBox(width: 4),
-                                        Text(
-                                          entry.value,
-                                          style: TextStyle(
-                                            color: colors.text,
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                      ],
-                                    );
-                                  }).toList(),
-                                ),
-                                const SizedBox(height: 40),
-                                // GRÁFICO
+                                const SizedBox(height: 28),
                                 SizedBox(
-                                  height: 350,
+                                  height: 340,
                                   child: _buildGroupedBarChart(colors),
                                 ),
                               ],
@@ -464,34 +494,38 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
       ),
     );
   }
+
+  /// Construye la gráfica de barras agrupadas con valores estrictamente enteros en eje Y y tooltips.
   Widget _buildGroupedBarChart(AppThemeColors colors) {
     double maxY = 0;
-    for (var group in _chartData) {
-      final Map<String, dynamic> metrics = group['metrics'] ?? {};
-      for (var val in metrics.values) {
+    for (final group in _chartData) {
+      final metrics = (group is Map && group['metrics'] is Map)
+          ? group['metrics'] as Map
+          : const {};
+      for (final val in metrics.values) {
         final dVal = (val as num).toDouble();
         if (dVal > maxY) maxY = dVal;
       }
     }
-    // 🔥 Damos un 30% de aire arriba para que quepan los números sin cortarse
-    maxY = maxY + (maxY * 0.3);
-    if (maxY == 0) maxY = 10;
+
+    maxY = maxY == 0 ? 10 : (maxY * 1.3).ceilToDouble();
 
     return BarChart(
       BarChartData(
         maxY: maxY,
-        // 🔥 FORZAR LOS NÚMEROS ARRIBA DE LAS BARRAS (SIEMPRE VISIBLES)
         barTouchData: BarTouchData(
           enabled: false,
           touchTooltipData: BarTouchTooltipData(
             tooltipPadding: EdgeInsets.zero,
             tooltipMargin: 4,
-            getTooltipColor: (_) => Colors.transparent, // Sin fondo oscuro
+            getTooltipColor: (_) => Colors.transparent,
             getTooltipItem: (group, groupIndex, rod, rodIndex) {
+              final intValue = rod.toY.ceil();
+              final label = intValue >= 10000
+                  ? NumberFormat.compact(locale: 'es').format(intValue)
+                  : NumberFormat('#,##0', 'es_CO').format(intValue);
               return BarTooltipItem(
-                NumberFormat.compact().format(
-                  rod.toY,
-                ), // Número formateado (ej. 1.5K)
+                label,
                 TextStyle(
                   color: colors.text,
                   fontWeight: FontWeight.bold,
@@ -505,11 +539,12 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
           bottomTitles: AxisTitles(
             sideTitles: SideTitles(
               showTitles: true,
-              reservedSize: 40,
+              reservedSize: 42,
               getTitlesWidget: (val, meta) {
                 final index = val.toInt();
                 if (index >= 0 && index < _chartData.length) {
-                  String label = _chartData[index]['groupName'] ?? '';
+                  final label = (_chartData[index]['groupName'] ?? '')
+                      .toString();
                   return Padding(
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
@@ -530,15 +565,18 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
           leftTitles: AxisTitles(
             sideTitles: SideTitles(
               showTitles: true,
-              reservedSize: 45,
-              getTitlesWidget: (v, m) => Text(
-                NumberFormat.compact().format(v),
-                style: TextStyle(
-                  color: colors.text.withValues(alpha: 0.6),
-                  fontSize: 10,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
+              reservedSize: 46,
+              getTitlesWidget: (v, m) {
+                if (v != v.roundToDouble()) return const SizedBox.shrink();
+                return Text(
+                  NumberFormat.compact(locale: 'es').format(v.toInt()),
+                  style: TextStyle(
+                    color: colors.text.withValues(alpha: 0.6),
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                  ),
+                );
+              },
             ),
           ),
           topTitles: const AxisTitles(
@@ -560,12 +598,15 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
         ),
         barGroups: _chartData.asMap().entries.map((e) {
           final groupIndex = e.key;
-          final Map<String, dynamic> metrics = e.value['metrics'] ?? {};
+          final Map<dynamic, dynamic> metrics =
+              (e.value is Map && e.value['metrics'] is Map)
+              ? e.value['metrics'] as Map
+              : const {};
 
-          List<BarChartRodData> rods = [];
+          final List<BarChartRodData> rods = [];
           for (int i = 0; i < _uniqueMetrics.length; i++) {
             final metricName = _uniqueMetrics[i];
-            final val = (metrics[metricName] as num?)?.toDouble() ?? 0.0;
+            final val = (metrics[metricName] as num?)?.ceil().toDouble() ?? 0.0;
             rods.add(
               BarChartRodData(
                 toY: val,
@@ -580,11 +621,7 @@ class _ReportViewerPageState extends State<ReportViewerPage> {
             x: groupIndex,
             barsSpace: 4,
             barRods: rods,
-            // 🔥 Le decimos que dibuje los números flotantes en TODAS las barras de este grupo
-            showingTooltipIndicators: List.generate(
-              rods.length,
-              (index) => index,
-            ),
+            showingTooltipIndicators: List.generate(rods.length, (idx) => idx),
           );
         }).toList(),
       ),

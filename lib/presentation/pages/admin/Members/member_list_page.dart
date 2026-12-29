@@ -1,20 +1,23 @@
-import 'dart:convert';
+import 'dart:async';
+import 'package:excel/excel.dart' hide Border;
+import 'package:file_saver/file_saver.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
-import 'package:excel/excel.dart' hide Border;
-import 'package:csv/csv.dart';
-import 'dart:typed_data';
-import 'package:file_saver/file_saver.dart';
-import '../../../../core/constants/api_constants.dart';
-import '../../../../data/repositories/generic_repository.dart';
-import '../../../widgets/master_layout.dart';
-import '../../../../core/user_session.dart';
-import '../../../../core/system_role_manager.dart';
 import '../../../../core/app_theme_colors.dart';
+import '../../../../core/constants/api_constants.dart';
+import '../../../../core/system_role_manager.dart';
+import '../../../../core/user_session.dart';
+import '../../../../data/repositories/generic_repository.dart';
+import '../../../../data/services/api_service.dart';
+import '../../../widgets/master_layout.dart';
+import '../../../widgets/ui_components/app_network_image.dart';
+import '../../../widgets/ui_components/organization_structure_selector.dart';
 import '../Users/user_form_page.dart';
+import 'member_bulk_upload_page.dart';
 import 'member_form_page.dart';
 
+/// Directorio de miembros con paginación y filtros en servidor, privacidad reforzada y exportación nativa .xlsx.
+/// Respeta la matriz de roles: Lider consulta su rama y agrega/carga nuevos; Admin edita; SuperAdmin da de baja/reactiva.
 class MemberListPage extends StatefulWidget {
   const MemberListPage({super.key});
 
@@ -23,93 +26,176 @@ class MemberListPage extends StatefulWidget {
 }
 
 class _MemberListPageState extends State<MemberListPage> {
-  final _repo = GenericRepository(endpoint: ApiConstants.members);
-  final _session = UserSession();
+  final ApiService _api = ApiService();
+  final GenericRepository _repo = GenericRepository(
+    endpoint: ApiConstants.members,
+  );
+  final ScrollController _scrollCtrl = ScrollController();
+  final UserSession _session = UserSession();
 
-  List<dynamic> _allItems = [];
-  List<dynamic> _filteredItems = [];
+  List<dynamic> _items = [];
+  List<dynamic> _structures = [];
 
   bool _isLoading = true;
+  bool _isLoadingMore = false;
+  bool _isExporting = false;
+  bool _hasNextPage = false;
+  int _currentPage = 1;
+  int _totalCount = 0;
+
   String _currentQuery = '';
   String _sortBy = 'name';
   bool _ascending = true;
+  String? _statusFilter;
+  int? _structureFilterId;
+  bool? _hasUserFilter;
 
-  // 🔥 ESTADO DEL OJO DE PRIVACIDAD
   bool _showSensitiveData = false;
+  Timer? _searchDebounce;
 
+  /// Inicializa estructuras de filtro, primera página del directorio y listener de scroll infinito.
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _scrollCtrl.addListener(_onScroll);
+    _loadStructures();
+    _loadPage(reset: true);
   }
 
-  Future<void> _loadData() async {
+  /// Libera el temporizador de búsqueda y el controlador de scroll al salir de la pantalla.
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  /// Dispara la carga incremental de la siguiente página cuando el usuario se acerca al final.
+  void _onScroll() {
+    if (_scrollCtrl.position.pixels >=
+            _scrollCtrl.position.maxScrollExtent - 220 &&
+        !_isLoading &&
+        !_isLoadingMore &&
+        _hasNextPage) {
+      _loadPage(reset: false);
+    }
+  }
+
+  /// Carga el árbol de estructuras visibles del actor para el filtro por sede/red/grupo.
+  Future<void> _loadStructures() async {
     try {
-      final data = await _repo.getAll();
-      if (mounted) {
+      final res = await _api.get(ApiConstants.organizationStructures);
+      if (!mounted) return;
+      setState(() {
+        _structures = res is List
+            ? res.where((s) => s is Map && s['isDeleted'] != true).toList()
+            : [];
+      });
+    } catch (_) {}
+  }
+
+  /// Construye los parámetros de consulta compartidos entre paginación y exportación .xlsx.
+  Map<String, String> _buildQueryParams(int page, {int? pageSize}) {
+    return <String, String>{
+      'page': page.toString(),
+      if (pageSize != null) 'pageSize': pageSize.toString(),
+      'sortBy': _sortBy,
+      'ascending': _ascending.toString(),
+      if (_currentQuery.trim().isNotEmpty) 'search': _currentQuery.trim(),
+      if (_statusFilter != null) 'status': _statusFilter!,
+      if (_structureFilterId != null)
+        'structureId': _structureFilterId.toString(),
+      if (_hasUserFilter != null) 'hasUserAccount': _hasUserFilter.toString(),
+    };
+  }
+
+  /// Consulta GET /api/members/paged aplicando filtros en servidor y RLS descendente.
+  Future<void> _loadPage({required bool reset}) async {
+    if (reset) {
+      setState(() {
+        _isLoading = true;
+        _currentPage = 1;
+      });
+    } else {
+      setState(() => _isLoadingMore = true);
+    }
+
+    final int targetPage = reset ? 1 : _currentPage + 1;
+    final queryStr = Uri(queryParameters: _buildQueryParams(targetPage)).query;
+
+    try {
+      final response = await _api.get('${ApiConstants.membersPaged}?$queryStr');
+      if (!mounted) return;
+
+      if (response is Map<String, dynamic>) {
+        final newItems = (response['items'] as List<dynamic>?) ?? [];
         setState(() {
-          _allItems = (data is List) ? data : [];
-          _applyFilters();
+          if (reset) {
+            _items = newItems;
+          } else {
+            _items.addAll(newItems);
+          }
+          _currentPage = (response['page'] as int?) ?? targetPage;
+          _totalCount = (response['totalCount'] as int?) ?? _items.length;
+          _hasNextPage = response['hasNextPage'] == true;
           _isLoading = false;
+          _isLoadingMore = false;
+        });
+      } else {
+        setState(() {
+          _isLoading = false;
+          _isLoadingMore = false;
         });
       }
     } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
+      if (!mounted) return;
+      setState(() {
+        _isLoading = false;
+        _isLoadingMore = false;
+      });
+      _showSnackbar(e.toString().replaceAll('Exception: ', ''), isError: true);
     }
   }
 
-  void _applyFilters() {
-    List<dynamic> temp = _allItems;
-    if (_currentQuery.isNotEmpty) {
-      final lower = _currentQuery.toLowerCase();
-      temp = _allItems.where((item) {
-        final fname = (item['firstName'] ?? '').toString().toLowerCase();
-        final lname = (item['lastName'] ?? '').toString().toLowerCase();
-        final email = (item['email'] ?? '').toString().toLowerCase();
-        final phone = (item['phone'] ?? '').toString().toLowerCase();
-        return fname.contains(lower) ||
-            lname.contains(lower) ||
-            email.contains(lower) ||
-            phone.contains(lower);
-      }).toList();
-    }
-    temp.sort((a, b) {
-      int cmp = 0;
-      switch (_sortBy) {
-        case 'email':
-          cmp = (a['email'] ?? "").toString().compareTo(b['email'] ?? "");
-          break;
-        case 'status':
-          final delA = (a['isDeleted'] == true) ? 1 : 0;
-          final delB = (b['isDeleted'] == true) ? 1 : 0;
-          cmp = delA.compareTo(delB);
-          break;
-        case 'name':
-        default:
-          final nameA = "${a['firstName']} ${a['lastName']}";
-          final nameB = "${b['firstName']} ${b['lastName']}";
-          cmp = nameA.compareTo(nameB);
-          break;
-      }
-      return _ascending ? cmp : -cmp;
+  /// Aplica debounce de 350 ms a la búsqueda en servidor del directorio.
+  void _onSearchChanged(String query) {
+    _currentQuery = query;
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 350), () {
+      if (mounted) _loadPage(reset: true);
     });
-    setState(() => _filteredItems = temp);
   }
 
+  /// Navega al formulario de miembro y refresca la lista si hubo cambios.
   Future<void> _navigateToForm([Map<String, dynamic>? item]) async {
-    final result = await Navigator.push(
+    final result = await Navigator.push<bool>(
       context,
       MaterialPageRoute(builder: (_) => MemberFormPage(existingMember: item)),
     );
-    if (result == true) _loadData();
+    if (result == true && mounted) {
+      _loadPage(reset: true);
+    }
   }
 
+  /// Abre la pantalla de Carga Masiva Unificada (.xlsx de 2 pestañas + .txt) y refresca al volver.
+  Future<void> _openBulkUploadPage() async {
+    final result = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => const MemberBulkUploadPage()),
+    );
+    if (result == true && mounted) {
+      _loadPage(reset: true);
+    }
+  }
+
+  /// Consulta la cuenta de usuario vinculada y abre su ficha en UserFormPage.
   Future<void> _navigateToUser(Map<String, dynamic> userSimple) async {
     final userRepo = GenericRepository(endpoint: ApiConstants.users);
     try {
-      final userFull = await userRepo.getById(userSimple['id']);
-      if (mounted) {
-        Navigator.push(
+      final userFull = await userRepo.getById(userSimple['id'] as int);
+      if (!mounted) return;
+      if (userFull is Map<String, dynamic>) {
+        await Navigator.push(
           context,
           MaterialPageRoute(
             builder: (_) => UserFormPage(existingUser: userFull),
@@ -117,10 +203,334 @@ class _MemberListPageState extends State<MemberListPage> {
         );
       }
     } catch (e) {
-      _showSnackbar("Error cargando usuario: $e", isError: true);
+      if (mounted) _showSnackbar('Error cargando usuario: $e', isError: true);
     }
   }
 
+  /// Alterna estado activo/inactivo del miembro (exclusivo de SuperAdmin).
+  Future<void> _toggleMemberStatus(Map<String, dynamic> item) async {
+    try {
+      await _repo.customPost(item['id'] as int, 'toggle-status');
+      if (!mounted) return;
+      final wasDeleted = item['isDeleted'] == true;
+      _showSnackbar(
+        wasDeleted
+            ? 'Miembro reactivado (su cuenta de usuario permanece suspendida hasta activación explícita).'
+            : 'Miembro dado de baja y cuenta desactivada.',
+      );
+      _loadPage(reset: true);
+    } catch (e) {
+      if (mounted) {
+        _showSnackbar(
+          e.toString().replaceAll('Exception: ', ''),
+          isError: true,
+        );
+      }
+    }
+  }
+
+  /// Copia datos sensibles al portapapeles únicamente cuando el modo privacidad está visible.
+  void _copyToClipboard(String text, String label) {
+    if (!_showSensitiveData) {
+      _showSnackbar(
+        'Activa "Mostrar Privacidad" para copiar datos de contacto.',
+        isWarning: true,
+      );
+      return;
+    }
+    if (text.trim().isEmpty) return;
+    Clipboard.setData(ClipboardData(text: text));
+    _showSnackbar('$label copiado al portapapeles.');
+  }
+
+  /// Exporta el directorio filtrado completo en formato nativo Excel (.xlsx) reemplazando CSV.
+  Future<void> _exportToXlsx() async {
+    if (_totalCount == 0) {
+      _showSnackbar('No hay miembros para exportar.', isWarning: true);
+      return;
+    }
+
+    setState(() => _isExporting = true);
+    try {
+      final List<dynamic> allFiltered = [];
+      int page = 1;
+      bool hasMore = true;
+
+      while (hasMore) {
+        final queryStr = Uri(
+          queryParameters: _buildQueryParams(page, pageSize: 100),
+        ).query;
+        final res = await _api.get('${ApiConstants.membersPaged}?$queryStr');
+        if (res is Map<String, dynamic>) {
+          final pageItems = (res['items'] as List<dynamic>?) ?? [];
+          allFiltered.addAll(pageItems);
+          hasMore = res['hasNextPage'] == true;
+          page++;
+        } else {
+          hasMore = false;
+        }
+      }
+
+      if (allFiltered.isEmpty) {
+        if (mounted) {
+          _showSnackbar('No hay miembros para exportar.', isWarning: true);
+        }
+        return;
+      }
+
+      final excel = Excel.createExcel();
+      const sheetName = 'Directorio_Miembros';
+      final defaultSheet = excel.getDefaultSheet();
+      final sheet = excel[sheetName];
+      if (defaultSheet != null && defaultSheet != sheetName) {
+        excel.delete(defaultSheet);
+      }
+
+      sheet.appendRow(<CellValue?>[
+        TextCellValue('ID'),
+        TextCellValue('Nombres'),
+        TextCellValue('Apellidos'),
+        TextCellValue('Documento'),
+        TextCellValue('Teléfono'),
+        TextCellValue('Email'),
+        TextCellValue('Dirección'),
+        TextCellValue('Estado'),
+        TextCellValue('Tiene Usuario'),
+        TextCellValue('Cargos y Estructuras'),
+      ]);
+
+      for (final raw in allFiltered) {
+        final item = raw as Map;
+        final rolesList = (item['rolesSummary'] as List<dynamic>?) ?? [];
+        final rolesFormatted = rolesList.map((r) => r.toString()).join(' ; ');
+
+        sheet.appendRow(<CellValue?>[
+          IntCellValue((item['id'] as int?) ?? 0),
+          TextCellValue((item['firstName'] ?? '').toString()),
+          TextCellValue((item['lastName'] ?? '').toString()),
+          TextCellValue((item['document'] ?? '').toString()),
+          TextCellValue((item['phone'] ?? '').toString()),
+          TextCellValue((item['email'] ?? '').toString()),
+          TextCellValue((item['address'] ?? '').toString()),
+          TextCellValue(item['isDeleted'] == true ? 'INACTIVO' : 'ACTIVO'),
+          TextCellValue(item['hasUserAccount'] == true ? 'SÍ' : 'NO'),
+          TextCellValue(rolesFormatted),
+        ]);
+      }
+
+      final encoded = excel.encode();
+      if (encoded == null) {
+        throw Exception('No se pudo codificar el archivo Excel.');
+      }
+
+      final fileName =
+          'Directorio_Miembros_${DateTime.now().millisecondsSinceEpoch}';
+      await FileSaver.instance.saveAs(
+        name: fileName,
+        bytes: Uint8List.fromList(encoded),
+        fileExtension: 'xlsx',
+        mimeType: MimeType.microsoftExcel,
+      );
+
+      if (mounted) {
+        _showSnackbar(
+          'Directorio exportado en Excel (.xlsx): ${allFiltered.length} miembro(s).',
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        _showSnackbar(
+          'Error al exportar: ${e.toString().replaceAll('Exception: ', '')}',
+          isError: true,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isExporting = false);
+    }
+  }
+
+  /// Abre el modal de filtros por Sede/Estructura, Cuenta de Usuario y Estado.
+  void _showFiltersBottomSheet(AppThemeColors colors, bool isAdminOrSuper) {
+    String? tempStatus = _statusFilter;
+    int? tempStructureId = _structureFilterId;
+    bool? tempHasUser = _hasUserFilter;
+
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: colors.cardBackground,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setModalState) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Filtrar Miembros',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: colors.text,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                if (isAdminOrSuper) ...[
+                  DropdownButtonFormField<String?>(
+                    initialValue: tempStatus,
+                    dropdownColor: colors.cardBackground,
+                    style: TextStyle(color: colors.text),
+                    decoration: const InputDecoration(labelText: 'Estado'),
+                    items: const [
+                      DropdownMenuItem(value: null, child: Text('Todos')),
+                      DropdownMenuItem(value: 'active', child: Text('Activos')),
+                      DropdownMenuItem(
+                        value: 'deleted',
+                        child: Text('Dados de baja'),
+                      ),
+                    ],
+                    onChanged: (v) => setModalState(() => tempStatus = v),
+                  ),
+                  const SizedBox(height: 14),
+                ],
+                DropdownButtonFormField<bool?>(
+                  initialValue: tempHasUser,
+                  dropdownColor: colors.cardBackground,
+                  style: TextStyle(color: colors.text),
+                  decoration: const InputDecoration(
+                    labelText: 'Cuenta de Acceso',
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: null, child: Text('Todos')),
+                    DropdownMenuItem(
+                      value: true,
+                      child: Text('Con cuenta de usuario'),
+                    ),
+                    DropdownMenuItem(
+                      value: false,
+                      child: Text('Sin cuenta de usuario'),
+                    ),
+                  ],
+                  onChanged: (v) => setModalState(() => tempHasUser = v),
+                ),
+                const SizedBox(height: 14),
+                if (_structures.isNotEmpty)
+                  OrganizationStructureSelector(
+                    label: 'Sede / Red / Grupo',
+                    value: tempStructureId,
+                    structures: _structures,
+                    allowNull: true,
+                    nullLabel: 'Todas las estructuras visibles',
+                    onChanged: (v) => setModalState(() => tempStructureId = v),
+                  ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          setState(() {
+                            _statusFilter = null;
+                            _structureFilterId = null;
+                            _hasUserFilter = null;
+                          });
+                          _loadPage(reset: true);
+                        },
+                        child: const Text('Limpiar'),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: colors.buttonBackground,
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          setState(() {
+                            _statusFilter = tempStatus;
+                            _structureFilterId = tempStructureId;
+                            _hasUserFilter = tempHasUser;
+                          });
+                          _loadPage(reset: true);
+                        },
+                        child: Text(
+                          'Aplicar',
+                          style: TextStyle(
+                            color: colors.buttonText,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Muestra un diálogo compacto con todos los cargos asignados al miembro seleccionado.
+  void _showRolesPopup(List<dynamic> rolesSummary, AppThemeColors colors) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: colors.cardBackground,
+        title: Text(
+          'Cargos y Estructuras',
+          style: TextStyle(color: colors.text, fontWeight: FontWeight.bold),
+        ),
+        content: rolesSummary.isEmpty
+            ? Text(
+                'Sin cargos asignados.',
+                style: TextStyle(color: colors.text.withValues(alpha: 0.7)),
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: rolesSummary
+                    .map(
+                      (r) => Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.verified_user,
+                              size: 16,
+                              color: colors.iconBackground,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                r.toString(),
+                                style: TextStyle(color: colors.text),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cerrar'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Muestra SnackBar flotante de confirmación, advertencia o error.
   void _showSnackbar(
     String message, {
     bool isError = false,
@@ -133,487 +543,220 @@ class _MemberListPageState extends State<MemberListPage> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(message, style: TextStyle(color: colors.text)),
+        content: Text(message, style: const TextStyle(color: Colors.white)),
         backgroundColor: bg,
         behavior: SnackBarBehavior.floating,
       ),
     );
   }
 
-  Future<void> _toggleMemberStatus(Map<String, dynamic> item) async {
-    final colors = Theme.of(context).extension<AppThemeColors>()!;
-    final bool isDeleted = item['isDeleted'] ?? false;
-    final linkedUser = item['linkedUser'];
+  /// Retorna la cantidad de filtros activos para el indicador superior.
+  int get _activeFilterCount =>
+      (_statusFilter != null ? 1 : 0) +
+      (_structureFilterId != null ? 1 : 0) +
+      (_hasUserFilter != null ? 1 : 0);
 
-    final normalizedRole = SystemRoles.normalize(_session.role);
-    if (normalizedRole != SystemRoles.superAdmin &&
-        normalizedRole != SystemRoles.admin) {
-      _showSnackbar(
-        "No tienes permisos para dar de baja a miembros.",
-        isError: true,
-      );
-      return;
-    }
-
-    if (linkedUser != null && linkedUser['id'] == _session.currentUser?.id) {
-      _showSnackbar("No puedes darte de baja a ti mismo.", isWarning: true);
-      return;
-    }
-
-    final bool? confirm = await showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.cardBackground,
-        title: Text(
-          isDeleted ? "Reactivar Miembro" : "Dar de Baja",
-          style: TextStyle(color: colors.text),
-        ),
-        content: Text(
-          isDeleted
-              ? "El miembro pasará a estado ACTIVO nuevamente."
-              : "El miembro pasará a estado INACTIVO.",
-          style: TextStyle(color: colors.text.withValues(alpha: 0.8)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: Text("Cancelar", style: TextStyle(color: colors.text)),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: isDeleted
-                  ? colors.successColor
-                  : colors.errorColor,
-            ),
-            child: Text(
-              isDeleted ? "Reactivar" : "Dar de Baja",
-              style: TextStyle(color: colors.buttonText),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm != true) return;
-    setState(() => _isLoading = true);
-    try {
-      await _repo.customPost(item['id'], 'toggle-status');
-      await _loadData();
-      _showSnackbar(isDeleted ? "Miembro reactivado" : "Miembro dado de baja");
-    } catch (e) {
-      if (mounted) setState(() => _isLoading = false);
-      _showSnackbar("Error: $e", isError: true);
-    }
-  }
-
-  void _copyToClipboard(String text, String type) {
-    Clipboard.setData(ClipboardData(text: text));
-    _showSnackbar("$type copiado al portapapeles");
-  }
-
-  void _showRolesPopup(List<dynamic> roles, AppThemeColors colors) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.cardBackground,
-        title: Text("Cargos y Roles", style: TextStyle(color: colors.text)),
-        content: roles.isEmpty
-            ? Text("Sin roles asignados.", style: TextStyle(color: colors.text))
-            : SizedBox(
-                width: double.maxFinite,
-                height: 250,
-                child: ListView.builder(
-                  itemCount: roles.length,
-                  itemBuilder: (context, index) {
-                    return Container(
-                      margin: const EdgeInsets.symmetric(vertical: 4),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: colors.text.withValues(alpha: 0.05),
-                        border: Border.all(color: colors.cardBorder),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        roles[index].toString(),
-                        style: TextStyle(
-                          color: colors.text,
-                          fontWeight: FontWeight.w500,
-                          fontSize: 13,
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text("Cerrar", style: TextStyle(color: colors.text)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ==========================================
-  // CARGA MASIVA DE MIEMBROS (EXCEL)
-  // ==========================================
-  void _showExcelHelpDialog() {
-    final colors = Theme.of(context).extension<AppThemeColors>()!;
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: colors.cardBackground,
-        title: Text(
-          "Formato del Excel",
-          style: TextStyle(color: colors.text, fontWeight: FontWeight.bold),
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                "Asegúrate de que la Hoja 1 de tu Excel tenga este orden exacto de columnas. La fila 1 se asume que son títulos y será ignorada.",
-                style: TextStyle(color: colors.text.withValues(alpha: 0.8)),
-              ),
-              const SizedBox(height: 15),
-              _excelCol("A", "Nombres (Obligatorio)", colors),
-              _excelCol("B", "Apellidos (Obligatorio)", colors),
-              _excelCol("C", "Documento/Cédula", colors),
-              _excelCol("D", "Teléfono", colors),
-              _excelCol("E", "Email", colors),
-              _excelCol("F", "Dirección", colors),
-              _excelCol("G", "ID de la Estructura (Red/Min)", colors),
-              _excelCol("H", "ID del Rol/Cargo", colors),
-              const SizedBox(height: 15),
-              Text(
-                "Nota: Para asignar rol (G y H), debes poner el número de ID correspondiente según tus catálogos. Si dejas G y H en blanco, se creará el miembro sin cargo.",
-                style: TextStyle(
-                  color: colors.warningColor,
-                  fontSize: 12,
-                  fontStyle: FontStyle.italic,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _handleBulkUpload();
-            },
-            child: Text(
-              "Entendido, Seleccionar Archivo",
-              style: TextStyle(
-                color: colors.iconBackground,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _excelCol(String letter, String desc, AppThemeColors colors) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 6),
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(
-              color: colors.iconBackground.withValues(alpha: 0.2),
-              borderRadius: BorderRadius.circular(4),
-            ),
-            child: Text(
-              letter,
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                color: colors.iconBackground,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(desc, style: TextStyle(color: colors.text)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _handleBulkUpload() async {
-    try {
-      List<PlatformFile> result = await FilePicker.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['xlsx', 'xls'],
-      );
-
-      if (result.isEmpty) return;
-
-      setState(() => _isLoading = true);
-
-      Uint8List? bytes = await result.first.readAsBytes();
-      if (bytes == null) {
-        throw Exception("No se pudieron leer los datos del archivo.");
-      }
-
-      var excel = Excel.decodeBytes(bytes);
-      List<Map<String, dynamic>> membersToUpload = [];
-
-      String firstTable = excel.tables.keys.first;
-      var rows = excel.tables[firstTable]!.rows;
-
-      for (int i = 1; i < rows.length; i++) {
-        var row = rows[i];
-        if (row.isEmpty ||
-            row[0]?.value == null ||
-            row[0]!.value.toString().trim().isEmpty) {
-          continue;
-        }
-
-        int? structureId;
-        int? roleId;
-        if (row.length > 6 && row[6]?.value != null) {
-          structureId = int.tryParse(
-            row[6]!.value.toString().replaceAll('.0', ''),
-          );
-        }
-        if (row.length > 7 && row[7]?.value != null) {
-          roleId = int.tryParse(row[7]!.value.toString().replaceAll('.0', ''));
-        }
-
-        Map<String, dynamic> memberPayload = {
-          "firstName": row[0]?.value?.toString().trim() ?? "",
-          "lastName":
-              (row.length > 1 ? row[1]?.value?.toString().trim() : "") ?? "",
-          "document":
-              (row.length > 2 ? row[2]?.value?.toString().trim() : "") ?? "",
-          "phone":
-              (row.length > 3 ? row[3]?.value?.toString().trim() : "") ?? "",
-          "email":
-              (row.length > 4 ? row[4]?.value?.toString().trim() : "") ?? "",
-          "address":
-              (row.length > 5 ? row[5]?.value?.toString().trim() : "") ?? "",
-        };
-
-        if (structureId != null &&
-            structureId > 0 &&
-            roleId != null &&
-            roleId > 0) {
-          memberPayload["roles"] = [
-            {"structureId": structureId, "roleId": roleId},
-          ];
-        } else {
-          memberPayload["roles"] = [];
-        }
-
-        membersToUpload.add(memberPayload);
-      }
-
-      if (membersToUpload.isEmpty) {
-        _showSnackbar(
-          "El archivo está vacío o sin nombres válidos.",
-          isError: true,
-        );
-        return;
-      }
-
-      final response = await _repo.customPost(0, 'bulk-upload', {
-        "members": membersToUpload,
-      });
-      await _loadData();
-      final count = response['count'] ?? membersToUpload.length;
-      _showSnackbar("¡Se cargaron $count miembros exitosamente!");
-    } catch (e) {
-      _showSnackbar("Error al procesar el Excel: $e", isError: true);
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
-  Future<void> _exportToExcel() async {
-    if (_filteredItems.isEmpty) {
-      _showSnackbar("No hay miembros para exportar.", isWarning: true);
-      return;
-    }
-
-    setState(() => _isLoading = true);
-
-    try {
-      List<List<dynamic>> csvData = [];
-      csvData.add([
-        "ID",
-        "Nombres",
-        "Apellidos",
-        "Cédula",
-        "Teléfono",
-        "Email",
-        "Dirección",
-        "Estado",
-        "Cargos y Roles",
-      ]);
-
-      for (var item in _filteredItems) {
-        final rolesList = item['rolesSummary'] as List<dynamic>? ?? [];
-        final String rolesFormatted = rolesList
-            .map(
-              (r) => r
-                  .toString()
-                  .replaceAll(' - ', ' : ')
-                  .replaceAll(' en ', ' : '),
-            )
-            .join(" ; ");
-
-        csvData.add([
-          item['id'] ?? '',
-          item['firstName'] ?? '',
-          item['lastName'] ?? '',
-          item['document'] ?? '',
-          item['phone'] ?? '',
-          item['email'] ?? '',
-          item['address'] ?? '',
-          (item['isDeleted'] == true) ? 'INACTIVO' : 'ACTIVO',
-          rolesFormatted,
-        ]);
-      }
-
-      String csvContent = const CsvEncoder().convert(csvData);
-      List<int> bom = [0xEF, 0xBB, 0xBF];
-      List<int> bytes = utf8.encode(csvContent);
-      Uint8List finalBytes = Uint8List.fromList(bom + bytes);
-
-      String fileName =
-          "Directorio_Miembros_${DateTime.now().millisecondsSinceEpoch}";
-
-      await FileSaver.instance.saveAs(
-        name: fileName,
-        bytes: finalBytes,
-        fileExtension: "csv",
-        mimeType: MimeType.csv,
-      );
-
-      _showSnackbar("Directorio exportado exitosamente.");
-    } catch (e) {
-      _showSnackbar("Error al exportar: $e", isError: true);
-    } finally {
-      if (mounted) setState(() => _isLoading = false);
-    }
-  }
-
+  /// Construye el directorio paginado de miembros con filtros, privacidad, exportación .xlsx y carga masiva.
   @override
   Widget build(BuildContext context) {
-    final normalizedRole = SystemRoles.normalize(_session.role);
-    final canManageStatus =
-        normalizedRole == SystemRoles.superAdmin ||
-        normalizedRole == SystemRoles.admin;
     final colors = Theme.of(context).extension<AppThemeColors>()!;
+    final isSuperAdmin = SystemRoles.isSuperAdmin(_session.role);
+    final isAdminOrSuper = SystemRoles.isAdminOrSuper(_session.role);
 
     return MasterLayout(
-      title: "Directorio de Miembros",
+      title: 'Directorio de Miembros',
       mode: PageMode.list,
       enableSearch: true,
-      onSearch: (q) {
-        _currentQuery = q;
-        _applyFilters();
-      },
+      onSearch: _onSearchChanged,
       enableSort: true,
       sortOptions: const [
-        SortOption("Nombre Completo", "name"),
-        SortOption("Email", "email"),
-        SortOption("Estado", "status"),
+        SortOption('Nombre Completo', 'name'),
+        SortOption('Email', 'email'),
+        SortOption('Estado', 'status'),
       ],
       onSort: (val, asc) {
         _sortBy = val;
         _ascending = asc;
-        _applyFilters();
+        _loadPage(reset: true);
       },
       onAdd: () => _navigateToForm(),
       customActions: [
-        if (canManageStatus)
-          MasterAction(
-            label: _showSensitiveData
-                ? "Ocultar Privacidad"
-                : "Mostrar Privacidad",
-            icon: _showSensitiveData ? Icons.visibility_off : Icons.visibility,
-            onPressed: () {
-              setState(() => _showSensitiveData = !_showSensitiveData);
-            },
-          ),
         MasterAction(
-          label: "Exportar (Excel/CSV)",
+          label: _showSensitiveData
+              ? 'Ocultar Privacidad'
+              : 'Mostrar Privacidad',
+          icon: _showSensitiveData ? Icons.visibility_off : Icons.visibility,
+          onPressed: () =>
+              setState(() => _showSensitiveData = !_showSensitiveData),
+        ),
+        MasterAction(
+          label: _isExporting ? 'Exportando...' : 'Exportar Excel (.xlsx)',
           icon: Icons.download,
           onPressed: () {
-            if (!_isLoading) _exportToExcel();
+            if (!_isLoading && !_isExporting) _exportToXlsx();
           },
         ),
-        if (canManageStatus)
-          MasterAction(
-            label: "Carga Masiva (Excel)",
-            icon: Icons.upload_file,
-            onPressed: () {
-              if (!_isLoading) _showExcelHelpDialog();
-            },
-          ),
+        MasterAction(
+          label: 'Carga Masiva Unificada',
+          icon: Icons.upload_file,
+          onPressed: () {
+            if (!_isLoading) _openBulkUploadPage();
+          },
+        ),
       ],
-      child: _isLoading
-          ? Center(
-              child: CircularProgressIndicator(color: colors.iconBackground),
-            )
-          : _filteredItems.isEmpty
-          ? Center(
-              child: Text(
-                "No se encontraron miembros",
-                style: TextStyle(color: colors.text),
-              ),
-            )
-          : ListView.builder(
-              padding: const EdgeInsets.all(12),
-              itemCount: _filteredItems.length,
-              itemBuilder: (context, index) {
-                return _MemberCardItem(
-                  item: _filteredItems[index],
-                  colors: colors,
-                  canManageStatus: canManageStatus,
-                  showSensitiveData:
-                      _showSensitiveData, // 🔥 PASAMOS LA BANDERA
-                  onEdit: () => _navigateToForm(_filteredItems[index]),
-                  onToggle: () => _toggleMemberStatus(_filteredItems[index]),
-                  onUser: () {
-                    final linkedUser = _filteredItems[index]['linkedUser'];
-                    if (linkedUser != null) _navigateToUser(linkedUser);
-                  },
-                  onShowRoles: () => _showRolesPopup(
-                    _filteredItems[index]['rolesSummary'] ?? [],
-                    colors,
-                  ),
-                  onCopy: (text, type) => _copyToClipboard(text, type),
-                );
-              },
+      child: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: BoxDecoration(
+              color: colors.cardBackground,
+              border: Border(bottom: BorderSide(color: colors.cardBorder)),
             ),
+            child: Row(
+              children: [
+                Text(
+                  'Mostrando ${_items.length} de $_totalCount miembro(s)',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: colors.text.withValues(alpha: 0.7),
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                if (_isExporting)
+                  const Padding(
+                    padding: EdgeInsets.only(right: 8),
+                    child: SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ),
+                TextButton.icon(
+                  onPressed: () =>
+                      _showFiltersBottomSheet(colors, isAdminOrSuper),
+                  icon: Icon(
+                    Icons.tune,
+                    size: 16,
+                    color: _activeFilterCount > 0
+                        ? colors.infoColor
+                        : colors.iconBackground,
+                  ),
+                  label: Text(
+                    _activeFilterCount > 0
+                        ? 'Filtros ($_activeFilterCount)'
+                        : 'Filtrar',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _activeFilterCount > 0
+                          ? colors.infoColor
+                          : colors.text,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _isLoading
+                ? Center(
+                    child: CircularProgressIndicator(
+                      color: colors.iconBackground,
+                    ),
+                  )
+                : RefreshIndicator(
+                    onRefresh: () => _loadPage(reset: true),
+                    color: colors.iconBackground,
+                    child: _items.isEmpty
+                        ? ListView(
+                            children: [
+                              const SizedBox(height: 120),
+                              Center(
+                                child: Text(
+                                  'No se encontraron miembros.',
+                                  style: TextStyle(color: colors.text),
+                                ),
+                              ),
+                            ],
+                          )
+                        : ListView.builder(
+                            controller: _scrollCtrl,
+                            padding: const EdgeInsets.all(12),
+                            itemCount:
+                                _items.length +
+                                (_hasNextPage || _isLoadingMore ? 1 : 0),
+                            itemBuilder: (context, index) {
+                              if (index == _items.length) {
+                                return Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 16,
+                                  ),
+                                  child: Center(
+                                    child: _isLoadingMore
+                                        ? CircularProgressIndicator(
+                                            color: colors.iconBackground,
+                                          )
+                                        : TextButton(
+                                            onPressed: () =>
+                                                _loadPage(reset: false),
+                                            child: const Text('Cargar más'),
+                                          ),
+                                  ),
+                                );
+                              }
+
+                              final item = Map<String, dynamic>.from(
+                                _items[index] as Map,
+                              );
+                              return _MemberCardItem(
+                                item: item,
+                                colors: colors,
+                                canEdit: isAdminOrSuper,
+                                canToggleStatus: isSuperAdmin,
+                                showSensitiveData: _showSensitiveData,
+                                onEdit: () => _navigateToForm(item),
+                                onToggle: () => _toggleMemberStatus(item),
+                                onUser: () {
+                                  final linkedUser = item['linkedUser'];
+                                  if (linkedUser is Map<String, dynamic>) {
+                                    _navigateToUser(linkedUser);
+                                  }
+                                },
+                                onShowRoles: () => _showRolesPopup(
+                                  (item['rolesSummary'] as List<dynamic>?) ??
+                                      [],
+                                  colors,
+                                ),
+                                onCopy: _copyToClipboard,
+                              );
+                            },
+                          ),
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
 
+/// Tarjeta individual de miembro con avatar R2 cacheado, enmascaramiento de datos sensibles y roles.
 class _MemberCardItem extends StatelessWidget {
   final Map<String, dynamic> item;
   final AppThemeColors colors;
-  final bool canManageStatus;
+  final bool canEdit;
+  final bool canToggleStatus;
   final bool showSensitiveData;
   final VoidCallback onEdit;
   final VoidCallback onToggle;
   final VoidCallback onUser;
   final VoidCallback onShowRoles;
-  final Function(String, String) onCopy;
+  final void Function(String text, String label) onCopy;
 
   const _MemberCardItem({
     required this.item,
     required this.colors,
-    required this.canManageStatus,
+    required this.canEdit,
+    required this.canToggleStatus,
     required this.showSensitiveData,
     required this.onEdit,
     required this.onToggle,
@@ -622,89 +765,28 @@ class _MemberCardItem extends StatelessWidget {
     required this.onCopy,
   });
 
-  // 🔥 MÉTODO PARA ENMASCARAR DATOS
-  String _maskData(String data, String type) {
-    if (showSensitiveData || data.isEmpty || data.contains('Sin ')) return data;
-
-    if (type == 'email') {
-      final parts = data.split('@');
-      if (parts.length != 2) return "***";
-      return "${parts[0].substring(0, 1)}***@${parts[1]}";
-    }
-
-    if (data.length > 4) {
-      return "***-***-${data.substring(data.length - 4)}";
-    }
-    return "***";
-  }
-
-  // 🔥 MODAL PARA VER LA FOTO EN GRANDE
-  void _showPhotoModal(BuildContext context, String photoUrl, String name) {
-    showDialog(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: MediaQuery.of(context).size.height * 0.5,
-                ),
-                child: Image.network(photoUrl, fit: BoxFit.contain),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              decoration: BoxDecoration(
-                color: colors.cardBackground,
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: colors.cardBorder),
-              ),
-              child: Text(
-                name,
-                style: TextStyle(
-                  color: colors.text,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 16,
-                ),
-                textAlign: TextAlign.center,
-              ),
-            ),
-            const SizedBox(height: 16),
-            IconButton(
-              icon: const Icon(Icons.cancel, color: Colors.white, size: 40),
-              onPressed: () => Navigator.pop(ctx),
-            ),
-          ],
-        ),
-      ),
-    );
+  /// Enmascara documentos, teléfonos o correos cuando el modo privacidad está cerrado.
+  String _mask(String raw) {
+    if (showSensitiveData || raw.isEmpty) return raw;
+    if (raw.length <= 4) return '****';
+    return '${raw.substring(0, 2)}****${raw.substring(raw.length - 2)}';
   }
 
   @override
   Widget build(BuildContext context) {
-    final idItem = item['id'] ?? '';
-    final fullName = "${item['firstName'] ?? ''} ${item['lastName'] ?? ''}"
+    final fullName = '${item['firstName'] ?? ''} ${item['lastName'] ?? ''}'
         .trim();
-    final String? photoUrl = item['photoUrl']; // 🔥 OBTENEMOS LA URL DE LA FOTO
-
-    // ENMASCARAMOS LOS DATOS SENSIBLES
-    final email = _maskData(item['email'] ?? '', 'email');
-    final phone = _maskData(item['phone'] ?? '', 'phone');
-
-    final bool isDeleted = item['isDeleted'] ?? false;
-    final bool isActive = !isDeleted;
-    final linkedUser = item['linkedUser'];
-    final List<dynamic> rolesSummary = item['rolesSummary'] ?? [];
+    final document = (item['document'] ?? '').toString();
+    final phone = (item['phone'] ?? '').toString();
+    final email = (item['email'] ?? '').toString();
+    final bool isDeleted = item['isDeleted'] == true;
+    final bool hasUser = item['hasUserAccount'] == true;
+    final List<dynamic> rolesSummary =
+        (item['rolesSummary'] as List<dynamic>?) ?? [];
 
     return Card(
       elevation: 2,
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 12),
       color: colors.cardBackground,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
@@ -714,106 +796,60 @@ class _MemberCardItem extends StatelessWidget {
         ),
       ),
       child: Padding(
-        padding: const EdgeInsets.all(12.0),
+        padding: const EdgeInsets.all(12),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Column(
               children: [
-                // 🔥 AVATAR CON IMAGEN Y MODAL
-                GestureDetector(
-                  onTap: () {
-                    if (photoUrl != null && photoUrl.isNotEmpty) {
-                      _showPhotoModal(context, photoUrl, fullName);
-                    }
-                  },
-                  child: Container(
-                    width: 50,
-                    height: 50,
-                    decoration: BoxDecoration(
-                      color: colors.iconBackground,
-                      shape: BoxShape.circle,
-                      border: Border.all(color: colors.iconBorder, width: 1.5),
-                      image: (photoUrl != null && photoUrl.isNotEmpty)
-                          ? DecorationImage(
-                              image: NetworkImage(photoUrl),
-                              fit: BoxFit.cover,
-                            )
-                          : null,
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: colors.iconBackground,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: colors.iconBorder, width: 1.5),
+                  ),
+                  child: ClipOval(
+                    child: AppNetworkImage(
+                      imageUrl: item['photoUrl']?.toString(),
+                      width: 48,
+                      height: 48,
+                      fallback: Center(
+                        child: Text(
+                          fullName.isNotEmpty ? fullName[0].toUpperCase() : 'M',
+                          style: TextStyle(
+                            color: colors.iconColor,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 18,
+                          ),
+                        ),
+                      ),
                     ),
-                    child: (photoUrl == null || photoUrl.isEmpty)
-                        ? Center(
-                            child: Text(
-                              fullName.isNotEmpty
-                                  ? fullName[0].toUpperCase()
-                                  : "?",
-                              style: TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.bold,
-                                color: colors.iconColor,
-                              ),
-                            ),
-                          )
-                        : null,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
+                    horizontal: 5,
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: (isActive ? colors.successColor : colors.errorColor)
-                        .withValues(alpha: 0.1),
+                    color: (isDeleted ? colors.errorColor : colors.successColor)
+                        .withValues(alpha: 0.12),
                     borderRadius: BorderRadius.circular(4),
-                    border: Border.all(
-                      color:
-                          (isActive ? colors.successColor : colors.errorColor)
-                              .withValues(alpha: 0.3),
-                    ),
                   ),
                   child: Text(
-                    isActive ? "ACTIVO" : "INACT.",
+                    isDeleted ? 'INACTIVO' : 'ACTIVO',
                     style: TextStyle(
                       fontSize: 8,
                       fontWeight: FontWeight.bold,
-                      color: isActive ? colors.successColor : colors.errorColor,
+                      color: isDeleted
+                          ? colors.errorColor
+                          : colors.successColor,
                     ),
                   ),
                 ),
-                if (linkedUser != null) ...[
-                  const SizedBox(height: 6),
-                  InkWell(
-                    onTap: onUser,
-                    borderRadius: BorderRadius.circular(4),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: colors.iconBackground,
-                        borderRadius: BorderRadius.circular(4),
-                        border: Border.all(color: colors.iconBorder),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(Icons.person, size: 10, color: colors.iconColor),
-                          const SizedBox(width: 2),
-                          Text(
-                            "USER",
-                            style: TextStyle(
-                              fontSize: 8,
-                              fontWeight: FontWeight.bold,
-                              color: colors.iconColor,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
               ],
             ),
             const SizedBox(width: 12),
@@ -822,43 +858,25 @@ class _MemberCardItem extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Expanded(
-                        child: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                "Id: $idItem - $fullName",
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 15,
-                                  color: isActive
-                                      ? colors.text
-                                      : colors.text.withValues(alpha: 0.5),
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: IconButton(
-                                padding: EdgeInsets.zero,
-                                icon: Icon(
-                                  Icons.copy,
-                                  size: 13,
-                                  color: colors.text.withValues(alpha: 0.4),
-                                ),
-                                onPressed: () => onCopy(fullName, "Nombre"),
-                              ),
-                            ),
-                          ],
+                        child: Text(
+                          fullName,
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 15,
+                            color: isDeleted
+                                ? colors.text.withValues(alpha: 0.5)
+                                : colors.text,
+                            decoration: isDeleted
+                                ? TextDecoration.lineThrough
+                                : null,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (canManageStatus)
+                      if (canEdit || canToggleStatus)
                         SizedBox(
                           width: 24,
                           height: 24,
@@ -874,59 +892,42 @@ class _MemberCardItem extends StatelessWidget {
                               if (val == 'edit') onEdit();
                               if (val == 'toggle') onToggle();
                             },
-                            itemBuilder: (ctx) => [
-                              PopupMenuItem(
-                                value: 'edit',
-                                child: Row(
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.all(4),
-                                      decoration: BoxDecoration(
-                                        color: colors.iconBackground,
-                                        shape: BoxShape.circle,
-                                        border: Border.all(
-                                          color: colors.iconBorder,
-                                        ),
-                                      ),
-                                      child: Icon(
+                            itemBuilder: (_) => [
+                              if (canEdit && !isDeleted)
+                                PopupMenuItem(
+                                  value: 'edit',
+                                  child: Row(
+                                    children: [
+                                      Icon(
                                         Icons.edit,
-                                        size: 14,
-                                        color: colors.iconColor,
+                                        size: 16,
+                                        color: colors.iconBackground,
                                       ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      "Editar",
-                                      style: TextStyle(color: colors.text),
-                                    ),
-                                  ],
+                                      const SizedBox(width: 8),
+                                      Text(
+                                        'Editar',
+                                        style: TextStyle(color: colors.text),
+                                      ),
+                                    ],
+                                  ),
                                 ),
-                              ),
-                              if (canManageStatus)
+                              if (canToggleStatus)
                                 PopupMenuItem(
                                   value: 'toggle',
                                   child: Row(
                                     children: [
-                                      Container(
-                                        padding: const EdgeInsets.all(4),
-                                        decoration: BoxDecoration(
-                                          color: colors.iconBackground,
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: colors.iconBorder,
-                                          ),
-                                        ),
-                                        child: Icon(
-                                          isActive
-                                              ? Icons.person_off
-                                              : Icons.person_add,
-                                          size: 14,
-                                          color: colors.iconColor,
-                                        ),
+                                      Icon(
+                                        isDeleted
+                                            ? Icons.restore_from_trash
+                                            : Icons.person_off,
+                                        size: 16,
+                                        color: isDeleted
+                                            ? colors.successColor
+                                            : colors.errorColor,
                                       ),
                                       const SizedBox(width: 8),
                                       Text(
-                                        isActive ? "Dar de Baja" : "Activar",
+                                        isDeleted ? 'Reactivar' : 'Dar de baja',
                                         style: TextStyle(color: colors.text),
                                       ),
                                     ],
@@ -937,65 +938,91 @@ class _MemberCardItem extends StatelessWidget {
                         ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  Row(
+                  const SizedBox(height: 4),
+                  if (document.isNotEmpty)
+                    _buildContactRow(
+                      Icons.badge_outlined,
+                      _mask(document),
+                      () => onCopy(document, 'Documento'),
+                    ),
+                  if (phone.isNotEmpty)
+                    _buildContactRow(
+                      Icons.phone,
+                      _mask(phone),
+                      () => onCopy(phone, 'Teléfono'),
+                    ),
+                  if (email.isNotEmpty)
+                    _buildContactRow(
+                      Icons.email_outlined,
+                      _mask(email),
+                      () => onCopy(email, 'Email'),
+                    ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
                     children: [
                       InkWell(
                         onTap: onShowRoles,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(14),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
+                            horizontal: 8,
+                            vertical: 3,
                           ),
                           decoration: BoxDecoration(
-                            color: colors.text.withValues(alpha: 0.05),
-                            borderRadius: BorderRadius.circular(20),
+                            color: colors.text.withValues(alpha: 0.06),
+                            borderRadius: BorderRadius.circular(14),
                             border: Border.all(color: colors.cardBorder),
                           ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.assignment_ind_outlined,
-                                size: 12,
-                                color: colors.text.withValues(alpha: 0.8),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                "${rolesSummary.length} Cargo(s)",
-                                style: TextStyle(
-                                  color: colors.text.withValues(alpha: 0.8),
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ],
+                          child: Text(
+                            rolesSummary.isEmpty
+                                ? 'Sin cargos'
+                                : '${rolesSummary.first}${rolesSummary.length > 1 ? ' (+${rolesSummary.length - 1})' : ''}',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: colors.text.withValues(alpha: 0.85),
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 10),
-                      if (phone.isNotEmpty && phone != 'Sin teléfono')
-                        Expanded(
-                          child: _CopyableRow(
-                            icon: Icons.phone_outlined,
-                            text: phone,
-                            type: "Teléfono",
-                            textColor: colors.text,
-                            onCopy: onCopy,
+                      if (hasUser && canEdit)
+                        InkWell(
+                          onTap: onUser,
+                          borderRadius: BorderRadius.circular(14),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: colors.iconBackground,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.account_circle,
+                                  size: 11,
+                                  color: colors.iconColor,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  'Cuenta',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    color: colors.iconColor,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                     ],
                   ),
-                  const SizedBox(height: 6),
-                  if (email.isNotEmpty && email != 'Sin email')
-                    _CopyableRow(
-                      icon: Icons.email_outlined,
-                      text: email,
-                      type: "Email",
-                      textColor: colors.text,
-                      onCopy: onCopy,
-                    ),
                 ],
               ),
             ),
@@ -1004,56 +1031,31 @@ class _MemberCardItem extends StatelessWidget {
       ),
     );
   }
-}
 
-class _CopyableRow extends StatelessWidget {
-  final IconData icon;
-  final String text;
-  final String type;
-  final Color textColor;
-  final Function(String, String) onCopy;
-
-  const _CopyableRow({
-    required this.icon,
-    required this.text,
-    required this.type,
-    required this.textColor,
-    required this.onCopy,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 14, color: textColor.withValues(alpha: 0.5)),
-        const SizedBox(width: 6),
-        Flexible(
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 12,
-              color: textColor.withValues(alpha: 0.8),
+  /// Construye una línea de contacto que permite copiar solo si el modo privacidad está desbloqueado.
+  Widget _buildContactRow(IconData icon, String display, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 2),
+        child: Row(
+          children: [
+            Icon(icon, size: 12, color: colors.text.withValues(alpha: 0.55)),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                display,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: colors.text.withValues(alpha: 0.78),
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-            overflow: TextOverflow.ellipsis,
-            maxLines: 1,
-          ),
+          ],
         ),
-        const SizedBox(width: 4),
-        SizedBox(
-          width: 20,
-          height: 20,
-          child: IconButton(
-            padding: EdgeInsets.zero,
-            icon: Icon(
-              Icons.copy,
-              size: 12,
-              color: textColor.withValues(alpha: 0.3),
-            ),
-            onPressed: () => onCopy(text, type),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }
